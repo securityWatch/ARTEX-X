@@ -1,0 +1,11 @@
+**/node_modules
+**/.next
+**/dist
+**/*.log
+.git
+.gitignore
+.claude
+deploy/data
+deploy/skills
+deploy/.env
+**/.DS_Store

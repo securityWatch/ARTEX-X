@@ -1,0 +1,122 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { Db } from "../db/pool.js";
+import { createTaskWithExploration, getTask, listTasks, taskFacets, type Task } from "../db/tasks.js";
+import { tokenResultTotal, tokenTotalsAll } from "../db/exploration.js";
+import { getTemplate } from "../db/templates.js";
+import { taskDTO } from "../dto/task.js";
+import type { Manager } from "../engine/manager.js";
+import { writeErr, writeJSON } from "../http.js";
+
+// Task surface: create (optionally from a template) / list / get / lifecycle.
+// The richer control / metadata / scope / goals / constraints / LLM / files /
+// archives / schedules surface lives in dedicated route modules (taskMeta,
+// taskScopeGoals, taskFiles, archives, schedules).
+
+export interface TaskRoutesDeps {
+  pool: Db;
+  manager: Manager;
+}
+
+function intParam(req: FastifyRequest): number | null {
+  const p = req.params as { id?: string };
+  const n = Number.parseInt(p.id ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+function num(v: unknown): number | undefined {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+export function taskRoutes(app: FastifyInstance, deps: TaskRoutesDeps): void {
+  const { pool, manager } = deps;
+
+  app.post("/api/tasks", async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    // A template pre-fills description/goal/remark/category/worker/coverage; any
+    // explicit body field still wins.
+    const templateId = num(body.template_id) ?? num(body.templateId);
+    const tpl = templateId ? await getTemplate(pool, templateId) : null;
+    if (templateId && !tpl) return writeErr(reply, 404, "template not found");
+
+    const description = str(body.description) || tpl?.description || "";
+    const goal = str(body.goal) || tpl?.goal || "";
+    if (!goal) return writeErr(reply, 400, "goal required");
+    const task = await createTaskWithExploration(pool, {
+      name: str(body.name) || tpl?.name || "",
+      description: description || goal,
+      goal,
+      workerCount: num(body.worker_count) ?? num(body.workerCount) ?? tpl?.workerCount ?? 0,
+      timeoutSeconds: num(body.timeout_seconds) ?? num(body.timeoutSeconds) ?? 0,
+      llmProfileId: num(body.llm_profile_id) ?? num(body.llmProfileId) ?? null,
+      coverageEnabled: body.coverage_enabled === undefined ? true : !!body.coverage_enabled,
+      planHeartbeatSeconds: num(body.plan_heartbeat_seconds) ?? undefined,
+      shareGlobalAssets: !!(body.share_global_assets ?? body.shareGlobalAssets),
+      remark: str(body.remark) || tpl?.remark || "",
+      categoryId: num(body.category_id) ?? num(body.categoryId) ?? tpl?.categoryId ?? null,
+    });
+    // Reference createTask writes the bare TaskDTO with 201 (not a {task:...} wrapper).
+    return writeJSON(reply, 201, taskDTO(task));
+  });
+
+  app.get("/api/tasks", async (req: FastifyRequest, reply: FastifyReply) => {
+    const q = req.query as { limit?: string; status?: string };
+    const limit = q.limit ? Number.parseInt(q.limit, 10) : 100;
+    const rows = await listTasks(pool, {
+      limit: Number.isFinite(limit) ? limit : 100,
+      status: (q.status as Task["status"]) || undefined,
+    });
+    const tokenMap = await tokenTotalsAll(pool);
+    const facets = await taskFacets(pool, rows);
+    return writeJSON(reply, 200, {
+      tasks: rows.map((t) => taskDTO(t, tokenMap.get(t.explorationId), facets.get(t.id))),
+    });
+  });
+
+  app.get("/api/tasks/:id", async (req: FastifyRequest, reply: FastifyReply) => {
+    const id = intParam(req);
+    if (id === null) return writeErr(reply, 400, "invalid id");
+    const t = await getTask(pool, id);
+    if (!t) return writeErr(reply, 404, "task not found");
+    const tokens = await tokenResultTotal(pool, t.explorationId);
+    const facets = await taskFacets(pool, [t]);
+    // Reference getTask writes the bare TaskDTO; the web client reads name/goal/id
+    // directly off this response (running state comes from /api/stats).
+    return writeJSON(reply, 200, taskDTO(t, tokens, facets.get(t.id)));
+  });
+
+  app.post("/api/tasks/:id/start", async (req: FastifyRequest, reply: FastifyReply) => {
+    const id = intParam(req);
+    if (id === null) return writeErr(reply, 400, "invalid id");
+    const ok = await manager.start(id);
+    if (!ok) return writeErr(reply, 409, "task already running or not found");
+    return writeJSON(reply, 200, { ok: true, status: "running" });
+  });
+
+  app.post("/api/tasks/:id/stop", async (req: FastifyRequest, reply: FastifyReply) => {
+    const id = intParam(req);
+    if (id === null) return writeErr(reply, 400, "invalid id");
+    const ok = manager.requestStop(id, "stopped");
+    if (!ok) return writeErr(reply, 409, "task not running");
+    return writeJSON(reply, 200, { ok: true });
+  });
+
+  app.post("/api/tasks/:id/pause", async (req: FastifyRequest, reply: FastifyReply) => {
+    const id = intParam(req);
+    if (id === null) return writeErr(reply, 400, "invalid id");
+    const ok = manager.pause(id);
+    if (!ok) return writeErr(reply, 409, "task not running");
+    return writeJSON(reply, 200, { ok: true });
+  });
+
+  app.post("/api/tasks/:id/resume", async (req: FastifyRequest, reply: FastifyReply) => {
+    const id = intParam(req);
+    if (id === null) return writeErr(reply, 400, "invalid id");
+    const ok = await manager.resume(id);
+    if (!ok) return writeErr(reply, 409, "task already running or not found");
+    return writeJSON(reply, 200, { ok: true });
+  });
+}

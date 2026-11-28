@@ -1,0 +1,588 @@
+import type { Pool, QueryResultRow } from "pg";
+import { cleanText, exec, query, queryOne, toNum, withTx } from "./query.js";
+
+// Task repository (mirrors db/task_*.go). Tasks own an exploration_id (the
+// reasoning graph) and carry lifecycle, LLM chain, and scheduling state.
+
+export type TaskStatus = "created" | "running" | "paused" | "done" | "failed" | "timeout";
+
+export interface Task {
+  id: number;
+  name: string;
+  categoryId: number | null;
+  description: string;
+  goal: string;
+  explorationId: number;
+  status: TaskStatus;
+  paused: boolean;
+  pauseReason: string;
+  queued: boolean;
+  queuedAt: Date | null;
+  queueMode: string;
+  llmProfileId: number | null;
+  activeLlmProfileId: number | null;
+  llmChainRevision: number;
+  companyId: number | null;
+  parentRef: string | null;
+  timeoutSeconds: number;
+  stopReason: string;
+  planHeartbeatSeconds: number;
+  coverageEnabled: boolean;
+  workerCount: number;
+  shareGlobalAssets: boolean;
+  remark: string;
+  pinnedAt: Date | null;
+  firstRunAt: Date | null;
+  deadlineAt: Date | null;
+  activeRunSeconds: number;
+  runSegmentStartedAt: Date | null;
+  archivedAt: Date | null;
+  deletedAt: Date | null;
+  completedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface TaskRow extends QueryResultRow {
+  id: string;
+  name: string;
+  category_id: string | null;
+  description: string;
+  goal: string;
+  exploration_id: string;
+  status: TaskStatus;
+  paused: boolean;
+  pause_reason: string;
+  queued: boolean;
+  queued_at: Date | null;
+  queue_mode: string;
+  llm_profile_id: string | null;
+  active_llm_profile_id: string | null;
+  llm_chain_revision: string;
+  company_id: string | null;
+  parent_ref: string | null;
+  timeout_seconds: number;
+  stop_reason: string;
+  plan_heartbeat_seconds: number;
+  coverage_enabled: boolean;
+  worker_count: number;
+  share_global_assets: boolean;
+  remark: string;
+  pinned_at: Date | null;
+  first_run_at: Date | null;
+  deadline_at: Date | null;
+  active_run_seconds: string;
+  run_segment_started_at: Date | null;
+  archived_at: Date | null;
+  deleted_at: Date | null;
+  completed_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const TASK_COLS = `id, name, category_id, description, goal, exploration_id, status, paused, pause_reason,
+  queued, queued_at, queue_mode, llm_profile_id, active_llm_profile_id, llm_chain_revision, company_id,
+  parent_ref, timeout_seconds, stop_reason, plan_heartbeat_seconds, coverage_enabled, worker_count,
+  share_global_assets, remark, pinned_at, first_run_at, deadline_at, active_run_seconds,
+  run_segment_started_at, archived_at, deleted_at, completed_at, created_at, updated_at`;
+
+function nullableNum(v: string | null): number | null {
+  return v === null ? null : toNum(v);
+}
+
+export function mapTask(r: TaskRow): Task {
+  return {
+    id: toNum(r.id),
+    name: r.name,
+    categoryId: nullableNum(r.category_id),
+    description: r.description,
+    goal: r.goal,
+    explorationId: toNum(r.exploration_id),
+    status: r.status,
+    paused: r.paused,
+    pauseReason: r.pause_reason,
+    queued: r.queued,
+    queuedAt: r.queued_at,
+    queueMode: r.queue_mode,
+    llmProfileId: nullableNum(r.llm_profile_id),
+    activeLlmProfileId: nullableNum(r.active_llm_profile_id),
+    llmChainRevision: toNum(r.llm_chain_revision),
+    companyId: nullableNum(r.company_id),
+    parentRef: r.parent_ref,
+    timeoutSeconds: r.timeout_seconds,
+    stopReason: r.stop_reason,
+    planHeartbeatSeconds: r.plan_heartbeat_seconds,
+    coverageEnabled: r.coverage_enabled,
+    workerCount: r.worker_count,
+    shareGlobalAssets: r.share_global_assets,
+    remark: r.remark,
+    pinnedAt: r.pinned_at,
+    firstRunAt: r.first_run_at,
+    deadlineAt: r.deadline_at,
+    activeRunSeconds: toNum(r.active_run_seconds),
+    runSegmentStartedAt: r.run_segment_started_at,
+    archivedAt: r.archived_at,
+    deletedAt: r.deleted_at,
+    completedAt: r.completed_at,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export interface CreateTaskInput {
+  name?: string;
+  description: string;
+  goal: string;
+  explorationId: number;
+  categoryId?: number | null;
+  companyId?: number | null;
+  llmProfileId?: number | null;
+  workerCount?: number;
+  timeoutSeconds?: number;
+  coverageEnabled?: boolean;
+  planHeartbeatSeconds?: number;
+  shareGlobalAssets?: boolean;
+  remark?: string;
+  paused?: boolean;
+}
+
+/** Inserts a task row bound to an existing exploration. */
+export async function createTask(pool: Pool, input: CreateTaskInput): Promise<Task> {
+  const row = await queryOne<TaskRow>(
+    pool,
+    `INSERT INTO tasks(name, description, goal, exploration_id, category_id, company_id, llm_profile_id,
+        worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+     RETURNING ${TASK_COLS}`,
+    [
+      cleanText(input.name ?? ""),
+      cleanText(input.description),
+      cleanText(input.goal),
+      input.explorationId,
+      input.categoryId ?? null,
+      input.companyId ?? null,
+      input.llmProfileId ?? null,
+      input.workerCount ?? 0,
+      input.timeoutSeconds ?? 0,
+      input.coverageEnabled ?? true,
+      input.planHeartbeatSeconds ?? 300,
+      input.shareGlobalAssets ?? false,
+      cleanText(input.remark ?? ""),
+      input.paused ?? false,
+    ],
+  );
+  return mapTask(row!);
+}
+
+export type CreateTaskWithExplorationInput = Omit<CreateTaskInput, "explorationId">;
+
+/**
+ * Creates an exploration (with its origin fact) and a task bound to it in one
+ * transaction, mirroring db/tasks.go CreateTaskWithOptions. The origin fact is
+ * the exploration graph root every intent traces its lineage to.
+ */
+export async function createTaskWithExploration(
+  pool: Pool,
+  input: CreateTaskWithExplorationInput,
+): Promise<Task> {
+  return withTx(pool, async (tx) => {
+    const expRow = await queryOne<{ id: string }>(
+      tx,
+      `INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`,
+      [cleanText(input.description), cleanText(input.goal)],
+    );
+    const explorationId = toNum(expRow?.id);
+    const originPayload = JSON.stringify({
+      summary: "任务起点：" + input.description + "；目标：" + input.goal,
+      description: cleanText(input.description),
+      goal: cleanText(input.goal),
+    });
+    await exec(
+      tx,
+      `INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+       VALUES ($1, 'fact', $2::jsonb, 0, 'origin', 'system')`,
+      [explorationId, originPayload],
+    );
+    const row = await queryOne<TaskRow>(
+      tx,
+      `INSERT INTO tasks(name, description, goal, exploration_id, category_id, company_id, llm_profile_id,
+          worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       RETURNING ${TASK_COLS}`,
+      [
+        cleanText(input.name ?? ""),
+        cleanText(input.description),
+        cleanText(input.goal),
+        explorationId,
+        input.categoryId ?? null,
+        input.companyId ?? null,
+        input.llmProfileId ?? null,
+        input.workerCount ?? 0,
+        input.timeoutSeconds ?? 0,
+        input.coverageEnabled ?? true,
+        input.planHeartbeatSeconds ?? 300,
+        input.shareGlobalAssets ?? false,
+        cleanText(input.remark ?? ""),
+        input.paused ?? false,
+      ],
+    );
+    return mapTask(row!);
+  });
+}
+
+/** Returns a live (not soft-deleted) task, or null. */
+export async function getTask(pool: Pool, id: number): Promise<Task | null> {
+  const row = await queryOne<TaskRow>(
+    pool,
+    `SELECT ${TASK_COLS} FROM tasks WHERE id = $1 AND deleted_at IS NULL`,
+    [id],
+  );
+  return row ? mapTask(row) : null;
+}
+
+/** Returns a task including soft-deleted rows (for internal/runtime lookups). */
+export async function getTaskAny(pool: Pool, id: number): Promise<Task | null> {
+  const row = await queryOne<TaskRow>(pool, `SELECT ${TASK_COLS} FROM tasks WHERE id = $1`, [id]);
+  return row ? mapTask(row) : null;
+}
+
+/** Finds the task that owns an exploration (exploration_id is UNIQUE). */
+export async function getTaskByExploration(pool: Pool, explorationId: number): Promise<Task | null> {
+  const row = await queryOne<TaskRow>(
+    pool,
+    `SELECT ${TASK_COLS} FROM tasks WHERE exploration_id = $1`,
+    [explorationId],
+  );
+  return row ? mapTask(row) : null;
+}
+
+export interface ListTasksFilter {
+  status?: TaskStatus;
+  includeArchived?: boolean;
+  includeDeleted?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+/** Lists tasks (newest first) with optional status/archive filters. */
+export async function listTasks(pool: Pool, filter: ListTasksFilter = {}): Promise<Task[]> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (!filter.includeDeleted) where.push("deleted_at IS NULL");
+  if (!filter.includeArchived) where.push("archived_at IS NULL");
+  if (filter.status) {
+    params.push(filter.status);
+    where.push(`status = $${params.length}`);
+  }
+  const limit = filter.limit ?? 100;
+  params.push(limit);
+  const limitIdx = params.length;
+  params.push(filter.offset ?? 0);
+  const offsetIdx = params.length;
+  const sql = `SELECT ${TASK_COLS} FROM tasks ${where.length ? "WHERE " + where.join(" AND ") : ""}
+    ORDER BY pinned_at DESC NULLS LAST, created_at DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`;
+  const rows = await query<TaskRow>(pool, sql, params);
+  return rows.map(mapTask);
+}
+
+// TaskFacets — per-task derived counters the list/detail UI shows (goal progress,
+// live workers, registered findings by severity). Mirrors the GoalsTotal/GoalsMet/
+// InFlight/Findings fields of server/dto.go TaskDTO, which the reference fills from
+// the reasoning graph + findings table rather than the tasks row itself.
+export interface TaskFacets {
+  goalsTotal: number;
+  goalsMet: number;
+  inFlight: number;
+  findings: { critical: number; high: number; medium: number; low: number };
+}
+
+/** Batched derived counters for a set of tasks, keyed by task.id. */
+export async function taskFacets(pool: Pool, tasks: Task[]): Promise<Map<number, TaskFacets>> {
+  const out = new Map<number, TaskFacets>();
+  if (tasks.length === 0) return out;
+  for (const t of tasks) {
+    out.set(t.id, { goalsTotal: 0, goalsMet: 0, inFlight: 0, findings: { critical: 0, high: 0, medium: 0, low: 0 } });
+  }
+
+  const expIds = [...new Set(tasks.map((t) => t.explorationId))];
+  const nodeRows = await query<{ exploration_id: string; goals_total: string; goals_met: string; in_flight: string }>(
+    pool,
+    `SELECT exploration_id,
+            count(*) FILTER (WHERE kind = 'goal') AS goals_total,
+            count(*) FILTER (WHERE kind = 'goal' AND state = 'met') AS goals_met,
+            count(*) FILTER (WHERE kind = 'intent' AND state = 'running') AS in_flight
+       FROM exploration_nodes
+      WHERE exploration_id = ANY($1::bigint[])
+      GROUP BY exploration_id`,
+    [expIds],
+  );
+  const byExp = new Map<number, { goalsTotal: number; goalsMet: number; inFlight: number }>();
+  for (const r of nodeRows) {
+    byExp.set(toNum(r.exploration_id), {
+      goalsTotal: toNum(r.goals_total),
+      goalsMet: toNum(r.goals_met),
+      inFlight: toNum(r.in_flight),
+    });
+  }
+
+  const taskIds = tasks.map((t) => t.id);
+  const fRows = await query<{ task_id: string; critical: string; high: string; medium: string; low: string }>(
+    pool,
+    `SELECT task_id,
+            count(*) FILTER (WHERE severity = 'critical') AS critical,
+            count(*) FILTER (WHERE severity = 'high') AS high,
+            count(*) FILTER (WHERE severity = 'medium') AS medium,
+            count(*) FILTER (WHERE severity = 'low') AS low
+       FROM findings
+      WHERE task_id = ANY($1::bigint[])
+      GROUP BY task_id`,
+    [taskIds],
+  );
+  const byTask = new Map<number, TaskFacets["findings"]>();
+  for (const r of fRows) {
+    byTask.set(toNum(r.task_id), {
+      critical: toNum(r.critical),
+      high: toNum(r.high),
+      medium: toNum(r.medium),
+      low: toNum(r.low),
+    });
+  }
+
+  for (const t of tasks) {
+    const f = out.get(t.id);
+    if (!f) continue;
+    const e = byExp.get(t.explorationId);
+    if (e) {
+      f.goalsTotal = e.goalsTotal;
+      f.goalsMet = e.goalsMet;
+      f.inFlight = e.inFlight;
+    }
+    const s = byTask.get(t.id);
+    if (s) f.findings = s;
+  }
+  return out;
+}
+
+/** Counts live tasks, optionally by status. */
+export async function countTasks(pool: Pool, status?: TaskStatus): Promise<number> {
+  const row = status
+    ? await queryOne<{ c: string }>(pool, `SELECT count(*) AS c FROM tasks WHERE deleted_at IS NULL AND status = $1`, [status])
+    : await queryOne<{ c: string }>(pool, `SELECT count(*) AS c FROM tasks WHERE deleted_at IS NULL`);
+  return toNum(row?.c);
+}
+
+// --- lifecycle mutations ----------------------------------------------------
+
+export async function setStatus(pool: Pool, id: number, status: TaskStatus, stopReason?: string): Promise<void> {
+  if (status === "done" || status === "failed" || status === "timeout") {
+    await exec(
+      pool,
+      `UPDATE tasks SET status = $1,
+         stop_reason = COALESCE($3, stop_reason),
+         completed_at = now(),
+         active_run_seconds = active_run_seconds + COALESCE(EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint, 0),
+         run_segment_started_at = NULL
+       WHERE id = $2 AND deleted_at IS NULL`,
+      [status, id, stopReason ?? null],
+    );
+    return;
+  }
+  await exec(pool, `UPDATE tasks SET status = $1 WHERE id = $2 AND deleted_at IS NULL`, [status, id]);
+}
+
+export async function setPaused(pool: Pool, id: number, paused: boolean, reason = ""): Promise<void> {
+  // Pausing settles the current run segment so paused wall-clock time is not
+  // counted toward active_run_seconds; resuming restarts a fresh segment via
+  // markRunning(). This mirrors the reference (active_run_seconds tracks only
+  // live execution time).
+  if (paused) {
+    await exec(
+      pool,
+      `UPDATE tasks SET paused = $2, pause_reason = $3,
+         active_run_seconds = active_run_seconds + COALESCE(EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint, 0),
+         run_segment_started_at = NULL,
+         status = CASE WHEN $2 THEN 'paused' WHEN status = 'paused' THEN 'running' ELSE status END
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [id, paused, cleanText(reason)],
+    );
+    return;
+  }
+  await exec(
+    pool,
+    `UPDATE tasks SET paused = $2, pause_reason = $3,
+       status = CASE WHEN $2 THEN 'paused' WHEN status = 'paused' THEN 'running' ELSE status END
+     WHERE id = $1 AND deleted_at IS NULL`,
+    [id, paused, cleanText(reason)],
+  );
+}
+
+export async function setQueued(pool: Pool, id: number, queued: boolean, mode = ""): Promise<void> {
+  await exec(
+    pool,
+    `UPDATE tasks SET queued = $2, queue_mode = $3, queued_at = CASE WHEN $2 THEN now() ELSE NULL END
+     WHERE id = $1 AND deleted_at IS NULL`,
+    [id, queued, mode],
+  );
+}
+
+/** Marks the task running and starts a run segment (accumulates active_run_seconds). */
+export async function markRunning(pool: Pool, id: number): Promise<void> {
+  await exec(
+    pool,
+    `UPDATE tasks SET status = 'running', paused = false, pause_reason = '',
+       first_run_at = COALESCE(first_run_at, now()),
+       run_segment_started_at = COALESCE(run_segment_started_at, now())
+     WHERE id = $1 AND deleted_at IS NULL`,
+    [id],
+  );
+}
+
+/** Accumulates the elapsed active run segment into active_run_seconds, then clears it. */
+export async function settleRunSegment(pool: Pool, id: number): Promise<void> {
+  await exec(
+    pool,
+    `UPDATE tasks SET
+       active_run_seconds = active_run_seconds + COALESCE(EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint, 0),
+       run_segment_started_at = NULL
+     WHERE id = $1 AND run_segment_started_at IS NOT NULL`,
+    [id],
+  );
+}
+
+export async function setLlmProfile(pool: Pool, id: number, profileId: number | null): Promise<void> {
+  await exec(
+    pool,
+    `UPDATE tasks SET llm_profile_id = $2, active_llm_profile_id = COALESCE($2, active_llm_profile_id)
+     WHERE id = $1 AND deleted_at IS NULL`,
+    [id, profileId],
+  );
+}
+
+export async function setActiveLlmProfile(pool: Pool, id: number, profileId: number | null): Promise<void> {
+  await exec(pool, `UPDATE tasks SET active_llm_profile_id = $2 WHERE id = $1 AND deleted_at IS NULL`, [id, profileId]);
+}
+
+/** Bumps the LLM chain revision (invalidates in-memory chain caches). */
+export async function bumpChainRevision(pool: Pool, id: number): Promise<number> {
+  const row = await queryOne<{ llm_chain_revision: string }>(
+    pool,
+    `UPDATE tasks SET llm_chain_revision = llm_chain_revision + 1 WHERE id = $1 RETURNING llm_chain_revision`,
+    [id],
+  );
+  return toNum(row?.llm_chain_revision);
+}
+
+export async function setDeadlineAt(pool: Pool, id: number, deadline: Date | null): Promise<void> {
+  await exec(pool, `UPDATE tasks SET deadline_at = $2 WHERE id = $1 AND deleted_at IS NULL`, [id, deadline]);
+}
+
+export async function setWorkerCount(pool: Pool, id: number, count: number): Promise<void> {
+  await exec(pool, `UPDATE tasks SET worker_count = $2 WHERE id = $1 AND deleted_at IS NULL`, [id, count]);
+}
+
+export async function setPinned(pool: Pool, id: number, pinned: boolean): Promise<void> {
+  await exec(
+    pool,
+    `UPDATE tasks SET pinned_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1 AND deleted_at IS NULL`,
+    [id, pinned],
+  );
+}
+
+/** Soft-deletes (sets deleted_at) and tears down the bound exploration atomically. */
+export async function softDeleteTask(pool: Pool, id: number): Promise<boolean> {
+  return withTx(pool, async (tx) => {
+    const row = await queryOne<{ exploration_id: string }>(
+      tx,
+      `SELECT exploration_id FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      [id],
+    );
+    if (!row) return false;
+    await exec(tx, `UPDATE tasks SET deleted_at = now() WHERE id = $1`, [id]);
+    // explorations/tasks use ON DELETE RESTRICT; the task row stays (soft-deleted)
+    // so we do not delete the exploration here.
+    return true;
+  });
+}
+
+// --- metadata / category (M6 control plane) --------------------------------
+
+export interface TaskMetadataPatch {
+  name?: string;
+  remark?: string;
+  pinned?: boolean;
+  shareGlobalAssets?: boolean;
+  workerCount?: number;
+}
+
+/** Field-level metadata update. Returns the updated task (or null if missing). */
+export async function updateMetadata(pool: Pool, id: number, patch: TaskMetadataPatch): Promise<Task | null> {
+  const sets: string[] = [];
+  const params: unknown[] = [id];
+  const pushVal = (col: string, value: unknown): void => {
+    params.push(value);
+    sets.push(`${col} = $${params.length}`);
+  };
+  if (patch.name !== undefined) pushVal("name", cleanText(patch.name));
+  if (patch.remark !== undefined) pushVal("remark", cleanText(patch.remark));
+  if (patch.shareGlobalAssets !== undefined) pushVal("share_global_assets", patch.shareGlobalAssets);
+  if (patch.workerCount !== undefined) pushVal("worker_count", patch.workerCount);
+  if (patch.pinned !== undefined) {
+    params.push(patch.pinned);
+    sets.push(`pinned_at = CASE WHEN $${params.length} THEN now() ELSE NULL END`);
+  }
+  if (sets.length === 0) return getTask(pool, id);
+  const row = await queryOne<TaskRow>(
+    pool,
+    `UPDATE tasks SET ${sets.join(", ")} WHERE id = $1 AND deleted_at IS NULL RETURNING ${TASK_COLS}`,
+    params,
+  );
+  return row ? mapTask(row) : null;
+}
+
+/** Assigns (or clears, when null) a task's category. Returns the updated task or null. */
+export async function setCategory(pool: Pool, id: number, categoryId: number | null): Promise<Task | null> {
+  const row = await queryOne<TaskRow>(
+    pool,
+    `UPDATE tasks SET category_id = $2 WHERE id = $1 AND deleted_at IS NULL RETURNING ${TASK_COLS}`,
+    [id, categoryId],
+  );
+  return row ? mapTask(row) : null;
+}
+
+export interface DeleteTaskResult {
+  deleted: boolean;
+  deletedIntents: number;
+  deletedFindings: number;
+}
+
+/**
+ * Soft-deletes a task, marks its intents deleted, and optionally deletes its
+ * findings. Traffic/evidence deletion belongs to the traffic subsystem (M8) and
+ * is intentionally omitted here.
+ */
+export async function deleteTaskWithCounts(
+  pool: Pool,
+  id: number,
+  opts: { alsoDeleteFindings?: boolean } = {},
+): Promise<DeleteTaskResult> {
+  return withTx(pool, async (tx) => {
+    const row = await queryOne<{ exploration_id: string }>(
+      tx,
+      `SELECT exploration_id FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      [id],
+    );
+    if (!row) return { deleted: false, deletedIntents: 0, deletedFindings: 0 };
+    const deletedIntents = await exec(
+      tx,
+      `UPDATE exploration_nodes SET state = 'deleted', completed_at = now()
+       WHERE exploration_id = $1 AND kind = 'intent' AND state <> 'deleted'`,
+      [row.exploration_id],
+    );
+    let deletedFindings = 0;
+    if (opts.alsoDeleteFindings) {
+      deletedFindings = await exec(tx, `DELETE FROM findings WHERE task_id = $1`, [id]);
+    }
+    await exec(tx, `UPDATE tasks SET deleted_at = now() WHERE id = $1`, [id]);
+    return { deleted: true, deletedIntents, deletedFindings };
+  });
+}

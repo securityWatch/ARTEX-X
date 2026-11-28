@@ -1,0 +1,513 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { Pool } from "pg";
+import { isBillingMessage } from "@artex-x/norma";
+import { exploration, type ExplorationStore, type NewActivity, type Node, type Activity } from "../db/exploration.js";
+import { recordToolUsage } from "../db/tools.js";
+import { getBool } from "../db/settings.js";
+import { markRunning, setStatus, setPaused, type Task } from "../db/tasks.js";
+import type { AppConfig } from "../config.js";
+import type { Broadcaster } from "../streaming/broadcaster.js";
+import type { TriggerEvent } from "../agent/prompts.js";
+import { Planner } from "../agent/planner.js";
+import { Worker, workerSessionId, type ExecuteResult } from "../agent/worker.js";
+import { decomposeGoals, fallbackGoal } from "../agent/goals.js";
+import { resolveLlmCandidates, type ResolvedLlm } from "./taskLlm.js";
+
+// Engine — one task's autonomous loop (ported from server/engine*.go). Wires the
+// dual-graph building blocks into an event-driven cycle: ensure goals (round 0) →
+// planner round (intents / goal judgement) → persistent workers claim & run frontier
+// intents → workers write facts/findings/assets back and notify the planner →
+// planner fans out follow-ups. Terminates when every goal is met, the frontier drains
+// with no open goal, or a guard (round cap / idle) trips.
+//
+// Concurrency model: one sequential planner loop + N persistent worker loops,
+// matching the reference (1 planner goroutine + N worker goroutines) and coupled
+// through the same notify channel. Cancellation is an AbortSignal; pause/stop abort
+// the loops and let the manager restart the task.
+
+export interface EngineDeps {
+  pool: Pool;
+  config: AppConfig;
+  task: Task;
+  broadcaster: Broadcaster;
+  /** Supplied to workers: extra Bash env routing egress through the record proxy. */
+  proxyEnv?: () => Record<string, string>;
+}
+
+// The reference engine runs ONE planner loop + N persistent worker loops,
+// coordinated through a notify channel: every worker completion / finding wakes the
+// planner (debounced), which runs a single planning round then sleeps again; each
+// worker loop independently claims the next open intent and, when none is available,
+// idles briefly and re-checks. This keeps all workers continuously busy and lets the
+// planner fan out narrow, fact-derived follow-ups the instant any worker returns —
+// the mechanism behind the reference's 60+ intents. We mirror that structure here.
+//
+// There is no hard round cap in the reference; it stops only when the planner proves
+// every goal (or the task times out / user stops). We keep a high guard cap plus an
+// idle guard (no queued/running intent and nothing added for a few short wake-ups) so
+// a genuinely stuck task still terminates instead of spinning forever.
+const MAX_ROUNDS = 1000;
+const IDLE_LIMIT = 12;
+const DEFAULT_WORKERS = 3;
+/** Planner fallback heartbeat when no worker/finding notify arrives (safety net). */
+const HEARTBEAT_MS = 120_000;
+/** Wait before re-planning while fully idle (no workers busy, nothing to do). */
+const IDLE_WAIT_MS = 20_000;
+/** How long a worker loop sleeps before re-checking the frontier for new work. */
+const IDLE_POLL_MS = 800;
+/**
+ * Bounded whole-intent re-runs after a transient `model_error` (provider 429/5xx/
+ * timeout/empty or a non-retryable 4xx). The provider already retries 429/5xx
+ * internally and runWorker fails over across the LLM profile pool, but a single
+ * env-config profile is one shot — so re-run the intent a couple of times with a
+ * short backoff before marking it blocked (reference re-runs on model_error).
+ */
+const MODEL_ERROR_RETRIES = 2;
+
+export class Engine {
+  private readonly store: ExplorationStore;
+  private readonly llm: ResolvedLlm[];
+  private llmIndex = 0;
+  private triggers: TriggerEvent[] = [];
+  private abort = new AbortController();
+  /** Pending planner wake-ups (resolved by notify(), the heartbeat timer, or abort). */
+  private wakeWaiters = new Set<() => void>();
+  private stopping = false;
+  private stopReason = "";
+  private opsec = false;
+  /** Set by runPlanner when every profile failed with a billing/quota block on the
+   *  last round; plannerLoop turns it into an immediate, actionable task failure. */
+  private lastModelError = "";
+
+  constructor(private readonly d: EngineDeps) {
+    this.store = exploration(d.pool, d.task.explorationId);
+    this.llm = [];
+  }
+
+  get aborted(): boolean {
+    return this.abort.signal.aborted;
+  }
+
+  /** Aborts the running loop (pause/stop). */
+  requestStop(reason: string): void {
+    this.stopping = true;
+    this.stopReason = reason;
+    this.abort.abort();
+  }
+
+  private emit = async (a: NewActivity): Promise<void> => {
+    const id = await this.store.appendActivity(a);
+    // Per-tool call accounting for the Tools page counts. One ledger row per tool
+    // invocation; best-effort so a ledger write can never disturb the agent loop.
+    if (a.kind === "tool_use" && a.tool) {
+      void recordToolUsage(this.d.pool, {
+        toolKey: a.tool,
+        agentKey: a.worker,
+        taskId: this.d.task.id,
+        explorationId: this.store.id,
+        intentId: a.nodeId,
+        sessionId: a.worker,
+      }).catch(() => {});
+    }
+    const act: Activity = {
+      id,
+      nodeId: a.nodeId ?? null,
+      worker: a.worker ?? null,
+      kind: a.kind ?? null,
+      tool: a.tool ?? null,
+      toolUseId: a.toolUseId ?? null,
+      isError: !!a.isError,
+      summary: a.summary ?? null,
+      detail: a.detail ?? null,
+      metadata: a.metadata ?? {},
+      inputTokens: a.inputTokens ?? null,
+      outputTokens: a.outputTokens ?? null,
+      cacheReadTokens: a.cacheReadTokens ?? null,
+      cacheWriteTokens: a.cacheWriteTokens ?? null,
+      mainSeg: a.mainSeg ?? null,
+      createdAt: new Date(),
+    };
+    this.d.broadcaster.publish(String(this.d.task.id), act);
+  };
+
+  /** Wakes the planner loop (and any sleeping worker) — mirrors reference t.Notify. */
+  private notify = (): void => {
+    for (const w of this.wakeWaiters) w();
+    this.wakeWaiters.clear();
+  };
+
+  private pushFinding = (intentId: number, summary: string): void => {
+    this.triggers.push({ kind: "finding", intentId, detail: summary });
+    this.notify();
+  };
+
+  /** Resolves on the next notify() / abort, or after `ms` (planner heartbeat). */
+  private waitForWake(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout>;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.wakeWaiters.delete(finish);
+        this.abort.signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      timer = setTimeout(finish, ms);
+      this.wakeWaiters.add(finish);
+      this.abort.signal.addEventListener("abort", finish, { once: true });
+    });
+  }
+
+  /** Abort-aware delay used by idle worker loops. */
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.abort.signal.aborted) {
+        resolve();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout>;
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        this.abort.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      this.abort.signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private rotateLlm(): void {
+    if (this.llm.length > 1) this.llmIndex = (this.llmIndex + 1) % this.llm.length;
+  }
+
+  private current(): ResolvedLlm | undefined {
+    return this.llm[this.llmIndex];
+  }
+
+  private workRoot(): string {
+    return join(this.d.config.dataDir, "tasks");
+  }
+
+  private ensureRunDir(intentId: number): string {
+    const dir = join(this.workRoot(), String(this.d.task.id), intentId > 0 ? `i${intentId}` : "");
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch {
+      /* best-effort; writes fail the same way an unwritable CWD would */
+    }
+    return dir;
+  }
+
+  // --- lifecycle ------------------------------------------------------------
+
+  async run(): Promise<void> {
+    const candidates = await resolveLlmCandidates(this.d.pool, this.d.config, this.d.task);
+    this.llm.push(...candidates);
+    try {
+      this.opsec = await getBool(this.d.pool, "opsec_enabled", false);
+    } catch {
+      this.opsec = false;
+    }
+    if (this.llm.length === 0) {
+      await this.finish("failed", "未配置可用的 LLM");
+      return;
+    }
+
+    try {
+      await markRunning(this.d.pool, this.d.task.id);
+      await setStatus(this.d.pool, this.d.task.id, "running");
+      // Clear orphan 'running' intents left by a prior crash / pause so the worker
+      // loops can re-claim them (claimIntent only picks 'open').
+      try {
+        await this.store.resetRunningIntents();
+      } catch {
+        /* best-effort */
+      }
+      await this.ensureGoals();
+
+      // Reference architecture: N persistent worker loops + one planner loop running
+      // concurrently, coupled only through notify(). Workers stay continuously busy
+      // (claiming the next open intent the moment they finish one) while the planner
+      // re-plans on every worker-done / finding. This is what lets narrow, fact-derived
+      // follow-up intents fan out immediately instead of waiting for a whole batch.
+      const workers = Array.from({ length: this.workerLimit() }, () => this.workerLoop());
+      const outcome = await this.plannerLoop();
+      this.abort.abort(); // planner is terminal — stop the worker loops
+      await Promise.allSettled(workers);
+      if (outcome === "stopped") {
+        await setPaused(this.d.pool, this.d.task.id, true, this.stopReason);
+      } else {
+        // Terminal finish (done/failed/timeout): close any frontier intents a
+        // worker had claimed but the abort cut short, so a finished task never
+        // shows dangling open/running intents (reference drains or closes them).
+        try {
+          await this.store.stopOpenIntents();
+        } catch {
+          /* best-effort */
+        }
+      }
+    } catch (err) {
+      this.abort.abort();
+      await this.finish("failed", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // --- planner loop ---------------------------------------------------------
+
+  // Runs one planning round per wake-up (worker-done / finding notify, or the
+  // heartbeat). Returns once the task reaches a terminal state.
+  private async plannerLoop(): Promise<"done" | "stopped"> {
+    let idle = 0;
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      if (round > 0) {
+        // Round 0 fires immediately to seed the first intents; after that we wait for
+        // a real edge (worker done / finding) or the heartbeat. When fully idle we use
+        // a short re-check delay so a stuck task stops quickly instead of after 10min.
+        await this.waitForWake(idle > 0 ? IDLE_WAIT_MS : HEARTBEAT_MS);
+      }
+      if (this.aborted) return this.stopping ? "stopped" : "done";
+
+      const triggers = this.triggers.splice(0);
+      const plan = await this.runPlanner(triggers);
+      if (this.aborted) return this.stopping ? "stopped" : "done";
+      // Every LLM profile failed with a billing/quota block (the key is out of
+      // budget / capped). Stop now with a clear, actionable reason so the task
+      // never appears stuck "running" while retrying a dead key for minutes.
+      if (!plan && this.lastModelError !== "") {
+        await this.finish(
+          "failed",
+          "LLM 额度/预算已耗尽（网关返回 429：Budget has been exceeded）。任务已自动停止，请为该 API Key 充值或更换 Key 后重新启动。",
+        );
+        return "done";
+      }
+      if (plan?.met) {
+        await this.finish("done", "goal met");
+        return "done";
+      }
+
+      const openGoal = await this.store.hasOpenGoal();
+      const active = await this.store.hasActiveIntent();
+      if (!openGoal) {
+        // No goal left open: finish once the frontier has fully drained.
+        if (!active) {
+          await this.finish("done", "全部目标已解决");
+          return "done";
+        }
+        idle = 0;
+        continue; // workers still finishing queued intents — wait for them
+      }
+      const added = plan?.writes.intents ?? 0;
+      if (!active && added === 0) {
+        // Open goals remain but nothing is queued/running and the planner added no new
+        // direction. Allow a few short wake-ups (it may still be about to prove a goal
+        // or waiting on a dependency), then stop to avoid an unbounded spin.
+        idle += 1;
+        if (idle >= IDLE_LIMIT) {
+          await this.finish("done", "长期无新方向");
+          return "done";
+        }
+      } else {
+        idle = 0;
+      }
+    }
+    await this.finish("done", "达到规划轮上限");
+    return "done";
+  }
+
+  // --- worker loops ---------------------------------------------------------
+
+  // One persistent worker: claim the next open intent, run it to settlement, repeat.
+  // When the frontier is momentarily empty it idles briefly and re-checks so a freshly
+  // planned intent is picked up without waiting for a batch barrier.
+  private async workerLoop(): Promise<void> {
+    while (!this.aborted) {
+      const claimed = await this.claimBatch(1);
+      if (this.aborted) return;
+      const intent = claimed[0];
+      if (!intent) {
+        await this.sleep(IDLE_POLL_MS);
+        continue;
+      }
+      await this.runIntent(intent);
+    }
+  }
+
+  private async finish(status: "done" | "failed" | "timeout", reason: string): Promise<void> {
+    try {
+      await setStatus(this.d.pool, this.d.task.id, status, reason);
+    } catch {
+      /* leave the task as-is if the update fails */
+    }
+  }
+
+  // --- goals ----------------------------------------------------------------
+
+  private async ensureGoals(): Promise<void> {
+    const goals = await this.store.listByKind("goal", 500);
+    if (goals.length > 0) return;
+    const primary = this.current();
+    if (!primary) return;
+    let written = 0;
+    try {
+      written = await decomposeGoals({
+        provider: primary.provider,
+        pool: this.d.pool,
+        store: this.store,
+        taskId: this.d.task.id,
+        goal: this.d.task.goal,
+        description: this.d.task.description,
+        emit: this.emit,
+        notify: this.notify,
+        notifyGoal: (texts) => this.triggers.push({ kind: "goal", goals: texts }),
+        opsec: this.opsec,
+      });
+    } catch {
+      written = 0;
+    }
+    if (written === 0) await fallbackGoal(this.store, this.d.task.goal);
+  }
+
+  // --- planner --------------------------------------------------------------
+
+  private async runPlanner(triggers: TriggerEvent[]) {
+    this.lastModelError = "";
+    for (let attempt = 0; attempt < Math.max(1, this.llm.length); attempt++) {
+      const llm = this.current();
+      if (!llm) return null;
+      const planner = new Planner({ provider: llm.provider, workDir: this.ensureRunDir(0), opsec: this.opsec });
+      try {
+        const res = await planner.plan({
+          taskId: this.d.task.id,
+          store: this.store,
+          pool: this.d.pool,
+          goal: this.d.task.goal,
+          triggers,
+          emit: this.emit,
+          notify: this.notify,
+          notifyFinding: this.pushFinding,
+          signal: this.abort.signal,
+        });
+        if (res.outcome.reason !== "model_error") return res;
+        // Carry a billing/quota block across the failover chain so that if EVERY
+        // profile fails, plannerLoop fails the task fast instead of idling.
+        if (isBillingMessage(res.outcome.error ?? "")) this.lastModelError = res.outcome.error ?? "";
+      } catch {
+        /* rotate below */
+      }
+      this.rotateLlm();
+    }
+    return null;
+  }
+
+  // --- workers --------------------------------------------------------------
+
+  private workerLimit(): number {
+    return Math.max(1, this.d.task.workerCount || DEFAULT_WORKERS);
+  }
+
+  /** Claims up to `limit` open frontier intents (each claimed to a distinct owner). */
+  private async claimBatch(limit: number): Promise<Node[]> {
+    const frontier = await this.store.frontier(limit);
+    const claimed: Node[] = [];
+    for (const n of frontier) {
+      if (claimed.length >= limit) break;
+      const owner = workerSessionId(this.store.id, n.id);
+      if (await this.store.claimIntent(n.id, owner)) claimed.push(n);
+    }
+    return claimed;
+  }
+
+  private async runIntent(intent: Node): Promise<void> {
+    const runDir = this.ensureRunDir(intent.id);
+    let res = await this.runWorker(intent, runDir);
+    // A `model_error` is a transient provider failure; re-run the whole intent a
+    // bounded number of times (rotating the profile pool between tries) before
+    // falling through to `blocked`. Skipped once stopping so pause/stop is honored.
+    for (let retry = 1; !this.stopping && res.reason === "model_error" && retry <= MODEL_ERROR_RETRIES; retry++) {
+      this.rotateLlm();
+      await this.sleep(600 * retry);
+      if (this.stopping) break;
+      res = await this.runWorker(intent, runDir);
+    }
+    if (this.stopping) return; // pause/stop: leave state for the manager to reconcile
+    try {
+      switch (res.reason) {
+        case "completed":
+          await this.store.setIntentState(intent.id, "done");
+          break;
+        case "max_turns":
+        case "timeout":
+          await this.store.setIntentState(intent.id, "exhausted");
+          break;
+        case "aborted_streaming":
+        case "aborted_tools":
+          await this.store.reopenIntent(intent.id);
+          return;
+        default:
+          await this.store.setIntentState(intent.id, "blocked");
+      }
+    } catch {
+      /* state CAS races are benign */
+    }
+    // Enrich the done trigger so the planner sees WHAT this worker concluded and
+    // which facts/findings it yielded — the reference renders the worker's output
+    // conclusion + yielded fact ids on every wake-up; without it the planner re-plans
+    // blind to the just-finished result and converges early.
+    let summary = "";
+    try {
+      const n = await this.store.getNode(intent.id);
+      if (n && typeof n.payload?.summary === "string") summary = n.payload.summary;
+    } catch {
+      /* best-effort */
+    }
+    let factIds: number[] = [];
+    try {
+      factIds = await this.store.factsYielded(intent.id);
+    } catch {
+      /* best-effort */
+    }
+    this.triggers.push({ kind: "done", intentId: intent.id, summary, detail: truncate(res.outcome.text, 800), factIds });
+    // Wake the planner immediately with this worker's conclusion + yielded facts so it
+    // can fan out the next narrow follow-up while the other workers keep running.
+    this.notify();
+  }
+
+  private async runWorker(intent: Node, runDir: string): Promise<ExecuteResult> {
+    let last: ExecuteResult | null = null;
+    for (let attempt = 0; attempt < Math.max(1, this.llm.length); attempt++) {
+      const llm = this.current();
+      if (!llm) break;
+      const worker = new Worker({ provider: llm.provider, opsec: this.opsec, proxyEnv: this.d.proxyEnv });
+      try {
+        const res = await worker.execute({
+          taskId: this.d.task.id,
+          store: this.store,
+          pool: this.d.pool,
+          intent,
+          runDir,
+          emit: this.emit,
+          notify: this.notify,
+          notifyFinding: this.pushFinding,
+          signal: this.abort.signal,
+        });
+        if (res.reason !== "model_error") return res;
+        last = res;
+      } catch {
+        /* rotate below */
+      }
+      this.rotateLlm();
+    }
+    return last ?? { reason: "model_error", writes: { intents: 0, facts: 0, findings: 0, assets: 0, goals: 0 }, outcome: { reason: "model_error", text: "", usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, turns: 0 } };
+  }
+}
+
+/** Caps a worker-output blob so the trigger context does not bloat each round. */
+function truncate(s: string, n: number): string {
+  const r = Array.from(s);
+  return r.length <= n ? s : r.slice(0, n).join("") + " …（已截断）";
+}

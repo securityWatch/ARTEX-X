@@ -1,0 +1,277 @@
+import {
+  addUsage,
+  emptyUsage,
+  textOf,
+  toolUsesOf,
+  type CompletionResult,
+  type Message,
+  type Provider,
+  type ToolResultBlock,
+  type Usage,
+} from "../llm/types.js";
+import type { TerminalReason } from "../harness/terminal.js";
+import { toolSpecs, type CoreTool, type ToolContext, type ToolResult } from "../tool/types.js";
+import type { TranscriptStore } from "../transcript/store.js";
+import type { Compactor } from "../compaction.js";
+
+/** Default per-turn stream idle watchdog (no-delta → abort). See SessionOptions. */
+const DEFAULT_STREAM_IDLE_MS = 120_000;
+
+// Events the agent loop surfaces to the caller (activity capture, UI, logging).
+export type AgentEvent =
+  | { kind: "thinking"; text: string }
+  | { kind: "text"; text: string }
+  | { kind: "tool_use"; id: string; name: string; input: unknown }
+  | { kind: "tool_result"; id: string; name: string; output: string; isError: boolean }
+  | { kind: "usage"; usage: Usage }
+  | { kind: "result"; reason: TerminalReason; text: string; usage: Usage; turns: number; error?: string };
+
+export interface SessionOptions {
+  provider: Provider;
+  systemPrompt: string;
+  tools: CoreTool[];
+  maxTurns?: number;
+  /** Wall-clock budget in ms (0/undefined = unlimited). Paired with maxTurns as the
+   *  real run bound, mirroring the reference agent's run_seconds budget. */
+  maxDuration?: number;
+  /** Per-turn stream watchdog: abort a single provider call if NO delta arrives for
+   *  this many ms (stalled connect / dead SSE read). Without it one wedged HTTP call
+   *  blocks gen.next() forever and the task hangs "running" (maxDuration is only
+   *  checked between turns). Default 120_000ms; 0 disables. */
+  streamIdleTimeoutMs?: number;
+  /** Injected as one final user turn when the budget is hit, so the agent can flush
+   *  conclusions (record_fact/report_finding) before stopping instead of being cut
+   *  mid-run with nothing written. Unset = terminate immediately at the budget. */
+  wrapupMessage?: string;
+  signal?: AbortSignal;
+  temperature?: number;
+  maxTokens?: number;
+  transcript?: TranscriptStore;
+  sessionId?: string;
+  toolContext?: Partial<ToolContext>;
+  compactor?: Compactor;
+}
+
+// A single agent conversation. prompt() runs the model/tool loop and yields
+// streaming events; it terminates with a `result` event carrying the terminal
+// reason. Mirrors norma/agentcore.Session.
+export class Session {
+  private readonly history: Message[] = [];
+
+  constructor(private readonly opts: SessionOptions) {}
+
+  get messages(): readonly Message[] {
+    return this.history;
+  }
+
+  async *prompt(user: string): AsyncGenerator<AgentEvent> {
+    this.push({ role: "user", content: user });
+    const specs = toolSpecs(this.opts.tools);
+    const maxTurns = this.opts.maxTurns ?? 100;
+    const maxDuration = this.opts.maxDuration ?? 0;
+    const idleMs = this.opts.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_MS;
+    const startedAt = Date.now();
+    let usage = emptyUsage();
+    let turns = 0;
+    let finalText = "";
+    let lastInputTokens = 0;
+    // Budget settlement (reference wrapup): when the turn ceiling or the wall-clock
+    // budget is hit and a wrapupMessage is configured, run ONE final turn so the
+    // agent can flush conclusions (record_fact/report_finding) before stopping,
+    // instead of being cut mid-exploration with nothing written back.
+    let settling = false;
+    let settleReason: TerminalReason | null = null;
+
+    for (;;) {
+      if (this.opts.signal?.aborted) {
+        yield resultEvent("aborted_streaming", finalText, usage, turns);
+        return;
+      }
+      if (!settling) {
+        const breach: TerminalReason | null =
+          maxDuration > 0 && Date.now() - startedAt >= maxDuration
+            ? "timeout"
+            : turns >= maxTurns
+              ? "max_turns"
+              : null;
+        if (breach) {
+          if (this.opts.wrapupMessage) {
+            settling = true;
+            settleReason = breach;
+            this.push({ role: "user", content: this.opts.wrapupMessage });
+          } else {
+            yield resultEvent(breach, finalText, usage, turns);
+            return;
+          }
+        } else {
+          turns += 1;
+        }
+      }
+
+      let completion: CompletionResult;
+      // Per-turn watchdog: bound a SINGLE provider call so one stalled connect / dead
+      // SSE read can never wedge the run (the root cause of tasks stuck "running" —
+      // maxDuration was only checked between turns, never mid-call). It aborts a
+      // combined signal on (a) parent abort, (b) idle: no delta for `idleMs`, or
+      // (c) the wall-clock deadline elapsing mid-stream. Providers honour req.signal
+      // for both the fetch and the response body, so the in-flight gen.next() rejects
+      // promptly when this fires.
+      const wd = new AbortController();
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      let watchdogHit: "idle" | "deadline" | null = null;
+      const onParentAbort = (): void => wd.abort();
+      this.opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+      const resetIdle = (): void => {
+        if (idleMs <= 0) return;
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          watchdogHit = "idle";
+          wd.abort();
+        }, idleMs);
+      };
+      try {
+        // Deadline watchdog for this turn. Skipped while settling: the original
+        // wall-clock budget has already elapsed, so the settlement turn is bounded by
+        // the idle watchdog instead (otherwise it would abort instantly and never run).
+        if (!settling && maxDuration > 0) {
+          const remaining = maxDuration - (Date.now() - startedAt);
+          if (remaining <= 0) {
+            watchdogHit = "deadline";
+            wd.abort();
+          } else {
+            deadlineTimer = setTimeout(() => {
+              watchdogHit = "deadline";
+              wd.abort();
+            }, remaining);
+          }
+        }
+        resetIdle();
+
+        const apiMessages = this.opts.compactor
+          ? await this.opts.compactor.pre(this.history, lastInputTokens, wd.signal)
+          : this.history;
+        const gen = this.opts.provider.stream({
+          system: this.opts.systemPrompt,
+          messages: apiMessages,
+          tools: specs,
+          signal: wd.signal,
+          temperature: this.opts.temperature,
+          maxTokens: this.opts.maxTokens,
+          sessionId: this.sessionId(),
+        });
+        let step = await gen.next();
+        while (!step.done) {
+          resetIdle();
+          const d = step.value;
+          if (d.kind === "text") yield { kind: "text", text: d.text };
+          else if (d.kind === "thinking") yield { kind: "thinking", text: d.text };
+          // tool_input partials are not surfaced as events
+          step = await gen.next();
+        }
+        completion = step.value;
+      } catch (err) {
+        const parentAborted = this.opts.signal?.aborted === true;
+        const timedOut = !parentAborted && watchdogHit !== null;
+        const reason: TerminalReason = parentAborted ? "aborted_streaming" : timedOut ? "timeout" : "model_error";
+        // Mid-stream budget/idle timeout: if a wrapup message is configured and we are
+        // not already settling, take ONE bounded settle turn to flush conclusions
+        // (mirrors the normal budget-break settlement). The settle turn is idle-bounded
+        // and not deadline-bounded, so it cannot loop indefinitely.
+        if (reason === "timeout" && !settling && this.opts.wrapupMessage) {
+          settling = true;
+          settleReason = "timeout";
+          this.push({ role: "user", content: this.opts.wrapupMessage });
+          continue;
+        }
+        // Surface the underlying provider error (HTTP status/body, timeout, network)
+        // on the terminal event so the activity trace records WHY the model failed —
+        // otherwise the caught error is silently dropped and `blocked` intents have no
+        // diagnostic. Only meaningful for the model_error / timeout paths.
+        const detail =
+          reason === "timeout"
+            ? `stream ${watchdogHit ?? "idle"} timeout`
+            : reason === "model_error"
+              ? describeError(err)
+              : undefined;
+        yield resultEvent(reason, finalText, usage, turns, detail);
+        return;
+      } finally {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        this.opts.signal?.removeEventListener("abort", onParentAbort);
+      }
+
+      usage = addUsage(usage, completion.usage);
+      lastInputTokens = completion.usage.inputTokens;
+      yield { kind: "usage", usage: completion.usage };
+      this.push(completion.message);
+
+      const text = textOf(completion.message);
+      if (text.length > 0) finalText = text;
+
+      const toolUses = toolUsesOf(completion.message);
+
+      // Settlement turn: execute any side-effecting tools (record_fact etc.) once,
+      // then stop with the original budget reason — do not loop for another reply.
+      if (settling) {
+        for (const tu of toolUses) {
+          yield { kind: "tool_use", id: tu.id, name: tu.name, input: tu.input };
+          const tr = await this.callTool(tu.name, tu.input);
+          yield { kind: "tool_result", id: tu.id, name: tu.name, output: tr.content, isError: !!tr.isError };
+        }
+        yield resultEvent(settleReason ?? "max_turns", finalText, usage, turns);
+        return;
+      }
+
+      if (toolUses.length === 0) {
+        yield resultEvent("completed", finalText, usage, turns);
+        return;
+      }
+
+      const resultBlocks: ToolResultBlock[] = [];
+      for (const tu of toolUses) {
+        yield { kind: "tool_use", id: tu.id, name: tu.name, input: tu.input };
+        const tr = await this.callTool(tu.name, tu.input);
+        yield { kind: "tool_result", id: tu.id, name: tu.name, output: tr.content, isError: !!tr.isError };
+        resultBlocks.push({ type: "tool_result", toolUseId: tu.id, content: tr.content, isError: !!tr.isError });
+      }
+      this.push({ role: "tool", content: resultBlocks });
+    }
+  }
+
+  private async callTool(name: string, input: unknown): Promise<ToolResult> {
+    const tool = this.opts.tools.find((t) => t.name === name);
+    if (!tool) return { content: `unknown tool: ${name}`, isError: true };
+    try {
+      return await tool.call(input, {
+        ...this.opts.toolContext,
+        signal: this.opts.signal,
+        sessionId: this.sessionId(),
+      });
+    } catch (err) {
+      return { content: err instanceof Error ? err.message : String(err), isError: true };
+    }
+  }
+
+  private push(m: Message): void {
+    this.history.push(m);
+    this.opts.transcript?.append(this.sessionId(), m);
+  }
+
+  private sessionId(): string {
+    return this.opts.sessionId ?? "default";
+  }
+}
+
+function resultEvent(reason: TerminalReason, text: string, usage: Usage, turns: number, error?: string): AgentEvent {
+  return { kind: "result", reason, text, usage, turns, ...(error ? { error } : {}) };
+}
+
+/** Compact, bounded description of a provider failure for the result metadata. */
+function describeError(err: unknown): string {
+  const raw =
+    err instanceof Error ? err.message || err.name || "Error" : err === undefined ? "unknown error" : String(err);
+  const chars = Array.from(raw);
+  return chars.length > 500 ? chars.slice(0, 500).join("") + "…" : raw;
+}

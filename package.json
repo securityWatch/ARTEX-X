@@ -1,0 +1,16 @@
+{
+  "name": "artex-x",
+  "version": "0.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter './packages/*' build && pnpm -r --filter './apps/*' build",
+    "build:web": "cd apps/web && npm run build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:api": "pnpm --filter @artex-x/api dev",
+    "dev:web": "cd apps/web && npm run dev"
+  }
+}
