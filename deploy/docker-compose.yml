@@ -1,0 +1,63 @@
+# artex-x one-click deploy (independent Postgres + app on host port 8799).
+#
+# Two supported modes — both driven by deploy/install.sh:
+#   1) Local build (default): `docker compose up -d --build`
+#      Builds the image from ./src (or ARTEX_X_BUILD_CONTEXT) and tags it
+#      ${ARTEX_X_IMAGE:-artex-x}:${ARTEX_X_TAG:-latest}.
+#   2) Prebuilt image (same model as the reference ARTEX deploy):
+#      set ARTEX_X_IMAGE to a registry image and ARTEX_X_PULL=1;
+#      install.sh runs `docker compose pull` then `up -d` (no local build).
+#
+# Runtime state (data / skills / JWT key) is bind-mounted so container recreates
+# keep it. The JWT signing key lives under ./keys (ARTEX_X_BASE_DIR) — not in the
+# browsable workspace — so logins survive redeploys, mirroring the reference's
+# ARTEX_JWT_KEY_DIR=/app/keys.
+services:
+  postgres:
+    image: docker.1ms.run/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artexx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-artexx}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artexx} -d ${POSTGRES_DB:-artexx}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  artex-x:
+    image: ${ARTEX_X_IMAGE:-artex-x}:${ARTEX_X_TAG:-latest}
+    build:
+      context: ${ARTEX_X_BUILD_CONTEXT:-./src}
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ARTEX_X_PG_DSN: postgres://${POSTGRES_USER:-artexx}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-artexx}?sslmode=disable
+      # JWT signing key persists under the mounted ./keys volume.
+      ARTEX_X_BASE_DIR: /app/keys
+      ARTEX_X_DATA_DIR: /app/data
+      ARTEX_X_SKILL_DIR: /app/skills
+      # LLM (matched to the reference gateway/model).
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ARTEX_X_LLM_PROVIDER: ${ARTEX_X_LLM_PROVIDER:-openai}
+      ARTEX_X_LLM_MODEL: ${ARTEX_X_LLM_MODEL:-deepseek-flash}
+      ARTEX_X_LLM_BASE_URL: ${ARTEX_X_LLM_BASE_URL:-https://your-llm-gateway.example.com/v1}
+      ARTEX_X_LLM_API_KEY: ${OPENAI_API_KEY:-}
+      ARTEX_X_HTTP_USER_AGENT: ${ARTEX_X_HTTP_USER_AGENT:-}
+      ARTEX_X_LOG_LEVEL: ${ARTEX_X_LOG_LEVEL:-}
+    ports:
+      - "${ARTEX_X_BIND_ADDR:-0.0.0.0}:${ARTEX_X_HOST_PORT:-8799}:3000"
+    volumes:
+      - ./data:/app/data
+      - ./keys:/app/keys
+      - ./skills:/app/skills
+    restart: unless-stopped
+
+volumes:
+  pgdata:

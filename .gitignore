@@ -1,0 +1,30 @@
+# deps
+node_modules/
+.pnpm-store/
+
+# build output
+dist/
+.next/
+out/
+*.tsbuildinfo
+
+# runtime data
+data/
+*.log
+uploads/
+
+# env / secrets
+.env
+.env.*
+!.env.example
+config.json
+# persisted JWT signing key (deploy ./keys volume)
+keys/
+jwt.key
+
+# misc
+.DS_Store
+coverage/
+
+# local agent worktrees (transient, not source)
+.claude/worktrees/

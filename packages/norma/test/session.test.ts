@@ -1,0 +1,212 @@
+import { describe, expect, it } from "vitest";
+import { Session, type AgentEvent } from "../src/agentcore/session.js";
+import type {
+  CompletionRequest,
+  CompletionResult,
+  ContentBlock,
+  Message,
+  Provider,
+  ProviderDelta,
+  Usage,
+} from "../src/llm/types.js";
+import type { CoreTool } from "../src/tool/types.js";
+
+// Session budget-settlement behaviour: when the turn ceiling / wall-clock budget
+// is hit AND a wrapupMessage is configured, the loop runs exactly ONE final turn
+// so side-effecting tools (record_fact/report_finding) can flush conclusions
+// before stopping — instead of being cut mid-exploration with nothing written.
+
+const ZERO: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+interface Scripted {
+  message: ContentBlock[];
+  stopReason?: CompletionResult["stopReason"];
+  delayMs?: number;
+}
+
+function mockProvider(script: Scripted[]): { provider: Provider; calls: () => number } {
+  let calls = 0;
+  const provider: Provider = {
+    format: "openai",
+    async *stream(_req: CompletionRequest): AsyncGenerator<ProviderDelta, CompletionResult, void> {
+      const step = script[Math.min(calls, script.length - 1)];
+      calls += 1;
+      if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs));
+      return {
+        message: { role: "assistant", content: step.message },
+        usage: ZERO,
+        stopReason: step.stopReason ?? "end",
+      };
+    },
+  };
+  return { provider, calls: () => calls };
+}
+
+function assistant(
+  text: string,
+  toolCalls: Array<{ id: string; name: string; input: unknown }> = [],
+): ContentBlock[] {
+  const content: ContentBlock[] = [];
+  if (text) content.push({ type: "text", text });
+  for (const t of toolCalls) content.push({ type: "tool_use", id: t.id, name: t.name, input: t.input });
+  return content;
+}
+
+async function collect(gen: AsyncGenerator<AgentEvent>): Promise<AgentEvent[]> {
+  const out: AgentEvent[] = [];
+  for await (const ev of gen) out.push(ev);
+  return out;
+}
+
+function countingTool(name: string, log: string[]): CoreTool {
+  return {
+    name,
+    description: name,
+    inputSchema: { type: "object" },
+    async call() {
+      log.push(name);
+      return { content: "ok" };
+    },
+  };
+}
+
+describe("Session budget settlement", () => {
+  it("runs one wrap-up turn when the turn ceiling is hit", async () => {
+    const log: string[] = [];
+    const tools = [countingTool("explore", log), countingTool("flush", log)];
+    const { provider, calls } = mockProvider([
+      { message: assistant("working", [{ id: "t1", name: "explore", input: {} }]), stopReason: "tool_use" },
+      { message: assistant("wrapping up", [{ id: "t2", name: "flush", input: {} }]), stopReason: "tool_use" },
+    ]);
+    const session = new Session({ provider, systemPrompt: "sys", tools, maxTurns: 1, wrapupMessage: "WRAP" });
+    const events = await collect(session.prompt("go"));
+    const result = events.find((e) => e.kind === "result");
+    expect(result).toMatchObject({ kind: "result", reason: "max_turns", text: "wrapping up", turns: 1 });
+    expect(calls()).toBe(2);
+    expect(log).toEqual(["explore", "flush"]);
+  });
+
+  it("stops immediately at the turn ceiling when no wrap-up message is set", async () => {
+    const log: string[] = [];
+    const tools = [countingTool("explore", log)];
+    const { provider, calls } = mockProvider([
+      { message: assistant("working", [{ id: "t1", name: "explore", input: {} }]), stopReason: "tool_use" },
+    ]);
+    const session = new Session({ provider, systemPrompt: "sys", tools, maxTurns: 1 });
+    const events = await collect(session.prompt("go"));
+    const result = events.find((e) => e.kind === "result");
+    expect(result).toMatchObject({ kind: "result", reason: "max_turns", turns: 1 });
+    expect(calls()).toBe(1);
+    expect(log).toEqual(["explore"]);
+  });
+
+  it("settles on the wall-clock budget with the timeout reason", async () => {
+    const log: string[] = [];
+    const tools = [countingTool("explore", log), countingTool("flush", log)];
+    const { provider, calls } = mockProvider([
+      {
+        message: assistant("working", [{ id: "t1", name: "explore", input: {} }]),
+        stopReason: "tool_use",
+        delayMs: 30,
+      },
+      { message: assistant("flushing", [{ id: "t2", name: "flush", input: {} }]), stopReason: "tool_use" },
+    ]);
+    const session = new Session({
+      provider,
+      systemPrompt: "sys",
+      tools,
+      maxTurns: 1000,
+      maxDuration: 10,
+      wrapupMessage: "WRAP",
+    });
+    const events = await collect(session.prompt("go"));
+    const result = events.find((e) => e.kind === "result");
+    expect(result).toMatchObject({ kind: "result", reason: "timeout", turns: 1 });
+    expect(calls()).toBe(2);
+    expect(log).toEqual(["explore", "flush"]);
+  });
+});
+
+// Stream watchdog: a single stalled provider call (dead connect / half-open SSE read)
+// must be aborted by the per-turn idle timeout instead of wedging the whole run —
+// the root cause of tasks stuck in status "running" forever.
+function abortErr(): Error {
+  return Object.assign(new Error("aborted"), { name: "AbortError" });
+}
+
+/** A provider whose stream never resolves unless its signal aborts (models a hung fetch). */
+function stalledProvider(): Provider {
+  return {
+    format: "openai",
+    async *stream(req: CompletionRequest): AsyncGenerator<ProviderDelta, CompletionResult, void> {
+      await new Promise<void>((_, reject) => {
+        if (req.signal?.aborted) {
+          reject(abortErr());
+          return;
+        }
+        req.signal?.addEventListener("abort", () => reject(abortErr()), { once: true });
+      });
+      return { message: { role: "assistant", content: "" }, usage: ZERO, stopReason: "end" };
+    },
+  };
+}
+
+describe("Session stream watchdog", () => {
+  it("aborts a stalled stream via the idle timeout and reports timeout", async () => {
+    const started = Date.now();
+    const session = new Session({
+      provider: stalledProvider(),
+      systemPrompt: "sys",
+      tools: [],
+      maxTurns: 1000,
+      streamIdleTimeoutMs: 25,
+    });
+    const events = await collect(session.prompt("go"));
+    const result = events.find((e) => e.kind === "result");
+    expect(result).toMatchObject({ kind: "result", reason: "timeout" });
+    // Must resolve promptly (idle timeout), not hang.
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("takes one bounded settle turn after a stream timeout, then stops", async () => {
+    const log: string[] = [];
+    const tools = [countingTool("flush", log)];
+    let calls = 0;
+    const provider: Provider = {
+      format: "openai",
+      async *stream(req: CompletionRequest): AsyncGenerator<ProviderDelta, CompletionResult, void> {
+        calls += 1;
+        if (calls === 1) {
+          // First turn stalls → idle watchdog aborts it.
+          await new Promise<void>((_, reject) => {
+            if (req.signal?.aborted) {
+              reject(abortErr());
+              return;
+            }
+            req.signal?.addEventListener("abort", () => reject(abortErr()), { once: true });
+          });
+          return { message: { role: "assistant", content: "" }, usage: ZERO, stopReason: "end" };
+        }
+        // Settle turn: flush conclusions via a side-effecting tool.
+        return {
+          message: { role: "assistant", content: [{ type: "tool_use", id: "f1", name: "flush", input: {} }] },
+          usage: ZERO,
+          stopReason: "tool_use",
+        };
+      },
+    };
+    const session = new Session({
+      provider,
+      systemPrompt: "sys",
+      tools,
+      maxTurns: 1000,
+      streamIdleTimeoutMs: 25,
+      wrapupMessage: "WRAP",
+    });
+    const events = await collect(session.prompt("go"));
+    const result = events.find((e) => e.kind === "result");
+    expect(result).toMatchObject({ kind: "result", reason: "timeout" });
+    expect(calls).toBe(2);
+    expect(log).toEqual(["flush"]);
+  });
+});

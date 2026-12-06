@@ -1,0 +1,13 @@
+# apps/web is a standalone npm project (the ported reference frontend, built with
+# npm ci + next build) — it is intentionally NOT a pnpm workspace package.
+packages:
+  - "apps/api"
+  - "packages/*"
+
+onlyBuiltDependencies:
+  - esbuild
+
+# esbuild ships a platform native binary via @esbuild/<platform>; its postinstall
+# only writes a bin symlink and is already whitelisted above. Never fail a plain
+# install over a skipped optional build script.
+strictDepBuilds: false
