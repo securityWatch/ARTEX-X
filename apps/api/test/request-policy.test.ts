@@ -3,6 +3,7 @@ import {
   buildRequestPolicy,
   checkBashRequest,
   extractHiddenDecoyPaths,
+  extendPolicyWithEgress,
   looksLikeDecoyFinding,
   matchDecoyPathInEvidence,
   urlAllowed,
@@ -33,6 +34,14 @@ describe("task request policy", () => {
     ]);
     expect(urlAllowed(widened, new URL("http://agentcapture.lab.local:48777/"))).toBe(true);
     expect(urlAllowed(widened, new URL("http://other.lab.local:48777/"))).toBe(false);
+  });
+
+  it("temporarily widens only the approved host and port", () => {
+    const approved = extendPolicyWithEgress(policy, [new URL("http://other.lab.local:4877/a")]);
+    expect(urlAllowed(approved, new URL("http://other.lab.local:4877/a"))).toBe(true);
+    expect(urlAllowed(approved, new URL("http://other.lab.local:4878/a"))).toBe(false);
+    expect(urlAllowed(approved, new URL("http://third.lab.local:4877/a"))).toBe(false);
+    expect(urlAllowed(policy, new URL("http://other.lab.local:4877/a"))).toBe(false);
   });
 
   it("allows only safe curl requests to the explicit origin", () => {

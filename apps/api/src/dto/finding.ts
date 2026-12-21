@@ -44,6 +44,10 @@ export interface FindingDTO {
   status: string;
   summary: string;
   evidence: string;
+  verification_status?: string;
+  verification_note?: string;
+  proof_quote?: string;
+  poe_level?: number;
   report?: string;
   task_id?: string;
   task_description?: string;
@@ -63,6 +67,10 @@ export function findingFromDB(f: Finding, assets: Map<number, Asset>): FindingDT
     status: f.status || "pending",
     summary: f.summary,
     evidence: f.evidence,
+    verification_status: f.verificationStatus,
+    verification_note: f.verificationNote,
+    proof_quote: f.proofQuote,
+    poe_level: f.poeLevel,
     ts: f.createdAt.toISOString(),
   };
   if (f.name) d.name = f.name;

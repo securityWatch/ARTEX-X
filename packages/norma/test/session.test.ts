@@ -22,6 +22,7 @@ interface Scripted {
   message: ContentBlock[];
   stopReason?: CompletionResult["stopReason"];
   delayMs?: number;
+  usage?: Usage;
 }
 
 function mockProvider(script: Scripted[]): { provider: Provider; calls: () => number } {
@@ -34,7 +35,7 @@ function mockProvider(script: Scripted[]): { provider: Provider; calls: () => nu
       if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs));
       return {
         message: { role: "assistant", content: step.message },
-        usage: ZERO,
+        usage: step.usage ?? ZERO,
         stopReason: step.stopReason ?? "end",
       };
     },
@@ -125,6 +126,44 @@ describe("Session budget settlement", () => {
     expect(calls()).toBe(2);
     expect(log).toEqual(["explore", "flush"]);
   });
+
+  it("stops when the total token cap is hit and allows one wrap-up turn", async () => {
+    const log: string[] = [];
+    const tools = [countingTool("explore", log), countingTool("flush", log)];
+    const used: Usage = { inputTokens: 600, outputTokens: 400, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const { provider, calls } = mockProvider([
+      { message: assistant("working", [{ id: "t1", name: "explore", input: {} }]), stopReason: "tool_use", usage: used },
+      { message: assistant("wrapped", [{ id: "t2", name: "flush", input: {} }]), stopReason: "tool_use" },
+    ]);
+    const session = new Session({
+      provider,
+      systemPrompt: "sys",
+      tools,
+      maxTurns: 100,
+      maxTotalTokens: 1000,
+      wrapupMessage: "WRAP",
+    });
+    const events = await collect(session.prompt("go"));
+    const result = events.find((e) => e.kind === "result");
+    expect(result).toMatchObject({ kind: "result", reason: "max_tokens", text: "wrapped", turns: 1 });
+    expect(calls()).toBe(2);
+    expect(log).toEqual(["explore", "flush"]);
+  });
+
+  it("stops immediately at the token cap without a wrap-up message", async () => {
+    const { provider, calls } = mockProvider([
+      {
+        message: assistant("working", [{ id: "t1", name: "explore", input: {} }]),
+        stopReason: "tool_use",
+        usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      },
+    ]);
+    const tools = [countingTool("explore", [])];
+    const session = new Session({ provider, systemPrompt: "sys", tools, maxTurns: 100, maxTotalTokens: 20 });
+    const events = await collect(session.prompt("go"));
+    expect(events.find((e) => e.kind === "result")).toMatchObject({ kind: "result", reason: "max_tokens", turns: 1 });
+    expect(calls()).toBe(1);
+  });
 });
 
 describe("Session durable checkpoint hooks", () => {
@@ -164,6 +203,55 @@ describe("Session durable checkpoint hooks", () => {
     expect(seen.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant"]);
     expect(starts).toEqual([{ id: "t1", name: "explore" }]);
     expect(results).toEqual([{ id: "t1", isError: false }]);
+  });
+});
+
+describe("Session untrusted tool boundary", () => {
+  it("wraps tool results in nonce-tagged markers before they reach the model", async () => {
+    const tools = [countingTool("explore", [])];
+    const { provider } = mockProvider([
+      { message: assistant("calling tool", [{ id: "t1", name: "explore", input: {} }]), stopReason: "tool_use" },
+      { message: assistant("done"), stopReason: "end" },
+    ]);
+    const session = new Session({ provider, systemPrompt: "sys", tools, untrustedBoundary: true });
+    await collect(session.prompt("go"));
+    const toolMessage = session.messages.find((m) => m.role === "tool");
+    expect(toolMessage).toBeTruthy();
+    const serialized = JSON.stringify(toolMessage);
+    expect(serialized).toContain("UNTRUSTED_TOOL_OUTPUT_");
+    expect(serialized).toContain("ok");
+  });
+
+  it("can disable the boundary explicitly", async () => {
+    const tools = [countingTool("explore", [])];
+    const { provider } = mockProvider([
+      { message: assistant("calling tool", [{ id: "t1", name: "explore", input: {} }]), stopReason: "tool_use" },
+      { message: assistant("done"), stopReason: "end" },
+    ]);
+    const session = new Session({ provider, systemPrompt: "sys", tools, untrustedBoundary: false });
+    await collect(session.prompt("go"));
+    expect(JSON.stringify(session.messages.find((m) => m.role === "tool"))).not.toContain("UNTRUSTED_TOOL_OUTPUT_");
+  });
+
+  it("truncates long tool results for the model in lean mode while preserving the event", async () => {
+    const longTool: CoreTool = {
+      name: "long",
+      description: "long",
+      inputSchema: { type: "object" },
+      async call() {
+        return { content: "x".repeat(100) };
+      },
+    };
+    const { provider } = mockProvider([
+      { message: assistant("calling", [{ id: "t1", name: "long", input: {} }]), stopReason: "tool_use" },
+      { message: assistant("done"), stopReason: "end" },
+    ]);
+    const session = new Session({ provider, systemPrompt: "sys", tools: [longTool], toolResultLimit: 20 });
+    const events = await collect(session.prompt("go"));
+    const toolMessage = JSON.stringify(session.messages.find((m) => m.role === "tool"));
+    expect(toolMessage).toContain("truncated by lean mode");
+    const toolResult = events.find((e) => e.kind === "tool_result");
+    expect(toolResult && toolResult.kind === "tool_result" ? toolResult.output : "").toBe("x".repeat(100));
   });
 });
 

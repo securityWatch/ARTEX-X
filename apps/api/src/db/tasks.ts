@@ -30,6 +30,10 @@ export interface Task {
   taskKind: TaskKind;
   taskDepth: number;
   timeoutSeconds: number;
+  budgetTokens: number;
+  budgetTurns: number;
+  intentBudgetTokens: number;
+  intentBudgetTurns: number;
   stopReason: string;
   planHeartbeatSeconds: number;
   coverageEnabled: boolean;
@@ -71,6 +75,10 @@ interface TaskRow extends QueryResultRow {
   task_kind: TaskKind;
   task_depth: number;
   timeout_seconds: number;
+  budget_tokens: number;
+  budget_turns: number;
+  intent_budget_tokens: number;
+  intent_budget_turns: number;
   stop_reason: string;
   plan_heartbeat_seconds: number;
   coverage_enabled: boolean;
@@ -92,6 +100,7 @@ interface TaskRow extends QueryResultRow {
 const TASK_COLS = `id, name, category_id, description, goal, exploration_id, status, paused, pause_reason,
   queued, queued_at, queue_mode, llm_profile_id, active_llm_profile_id, llm_chain_revision, company_id,
   parent_ref, parent_task_id, root_task_id, task_kind, task_depth, timeout_seconds, stop_reason, plan_heartbeat_seconds,
+  budget_tokens, budget_turns, intent_budget_tokens, intent_budget_turns,
   coverage_enabled, worker_count,
   share_global_assets, remark, pinned_at, first_run_at, deadline_at, active_run_seconds,
   run_segment_started_at, archived_at, deleted_at, completed_at, created_at, updated_at`;
@@ -124,6 +133,10 @@ export function mapTask(r: TaskRow): Task {
     taskKind: r.task_kind ?? "root",
     taskDepth: r.task_depth ?? 1,
     timeoutSeconds: r.timeout_seconds,
+    budgetTokens: r.budget_tokens ?? 0,
+    budgetTurns: r.budget_turns ?? 0,
+    intentBudgetTokens: r.intent_budget_tokens ?? 0,
+    intentBudgetTurns: r.intent_budget_turns ?? 0,
     stopReason: r.stop_reason,
     planHeartbeatSeconds: r.plan_heartbeat_seconds,
     coverageEnabled: r.coverage_enabled,
@@ -157,6 +170,10 @@ export interface CreateTaskInput {
   llmProfileId?: number | null;
   workerCount?: number;
   timeoutSeconds?: number;
+  budgetTokens?: number;
+  budgetTurns?: number;
+  intentBudgetTokens?: number;
+  intentBudgetTurns?: number;
   coverageEnabled?: boolean;
   planHeartbeatSeconds?: number;
   shareGlobalAssets?: boolean;
@@ -170,8 +187,9 @@ export async function createTask(pool: Pool, input: CreateTaskInput): Promise<Ta
     pool,
     `INSERT INTO tasks(name, description, goal, exploration_id, category_id, company_id, llm_profile_id,
         worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused,
-        parent_ref, parent_task_id, root_task_id, task_kind, task_depth)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        parent_ref, parent_task_id, root_task_id, task_kind, task_depth,
+        budget_tokens, budget_turns, intent_budget_tokens, intent_budget_turns)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
      RETURNING ${TASK_COLS}`,
     [
       cleanText(input.name ?? ""),
@@ -193,6 +211,10 @@ export async function createTask(pool: Pool, input: CreateTaskInput): Promise<Ta
       input.rootTaskId ?? null,
       input.taskKind ?? (input.parentTaskId ? "child" : "root"),
       input.taskDepth ?? 1,
+      input.budgetTokens ?? 0,
+      input.budgetTurns ?? 0,
+      input.intentBudgetTokens ?? 0,
+      input.intentBudgetTurns ?? 0,
     ],
   );
   const task = mapTask(row!);
@@ -236,8 +258,9 @@ export async function createTaskWithExploration(
       tx,
       `INSERT INTO tasks(name, description, goal, exploration_id, category_id, company_id, llm_profile_id,
           worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused,
-          parent_ref, parent_task_id, root_task_id, task_kind, task_depth)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+          parent_ref, parent_task_id, root_task_id, task_kind, task_depth,
+          budget_tokens, budget_turns, intent_budget_tokens, intent_budget_turns)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
        RETURNING ${TASK_COLS}`,
       [
         cleanText(input.name ?? ""),
@@ -259,6 +282,10 @@ export async function createTaskWithExploration(
         input.rootTaskId ?? null,
         input.taskKind ?? (input.parentTaskId ? "child" : "root"),
         input.taskDepth ?? 1,
+        input.budgetTokens ?? 0,
+        input.budgetTurns ?? 0,
+        input.intentBudgetTokens ?? 0,
+        input.intentBudgetTurns ?? 0,
       ],
     );
     const task = mapTask(row!);
@@ -691,6 +718,10 @@ export interface TaskMetadataPatch {
   pinned?: boolean;
   shareGlobalAssets?: boolean;
   workerCount?: number;
+  budgetTokens?: number;
+  budgetTurns?: number;
+  intentBudgetTokens?: number;
+  intentBudgetTurns?: number;
 }
 
 /** Field-level metadata update. Returns the updated task (or null if missing). */
@@ -705,6 +736,10 @@ export async function updateMetadata(pool: Pool, id: number, patch: TaskMetadata
   if (patch.remark !== undefined) pushVal("remark", cleanText(patch.remark));
   if (patch.shareGlobalAssets !== undefined) pushVal("share_global_assets", patch.shareGlobalAssets);
   if (patch.workerCount !== undefined) pushVal("worker_count", patch.workerCount);
+  if (patch.budgetTokens !== undefined) pushVal("budget_tokens", patch.budgetTokens);
+  if (patch.budgetTurns !== undefined) pushVal("budget_turns", patch.budgetTurns);
+  if (patch.intentBudgetTokens !== undefined) pushVal("intent_budget_tokens", patch.intentBudgetTokens);
+  if (patch.intentBudgetTurns !== undefined) pushVal("intent_budget_turns", patch.intentBudgetTurns);
   if (patch.pinned !== undefined) {
     params.push(patch.pinned);
     sets.push(`pinned_at = CASE WHEN $${params.length} THEN now() ELSE NULL END`);

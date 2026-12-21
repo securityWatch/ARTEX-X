@@ -16,6 +16,8 @@ import { computeCoverage, seedCoverageIntents, seedChainIntents } from "../agent
 import { resolveLlmCandidates, type ResolvedLlm } from "./taskLlm.js";
 import { processLocalDiscoveries, processPendingDiscoveries } from "../db/discovery.js";
 import { hasActiveChildTasks, hasChildTasks } from "../db/tasks.js";
+import { sessionBudget } from "../agent/budget.js";
+import type { Traffic } from "../subsystems/traffic/store.js";
 
 // Engine — one task's autonomous loop (ported from server/engine*.go). Wires the
 // dual-graph building blocks into an event-driven cycle: ensure goals (round 0) →
@@ -38,6 +40,8 @@ export interface EngineDeps {
   proxyEnv?: () => Record<string, string>;
   /** Starts a newly dispatched child/pivot task (Manager.start). */
   startTask?: (id: number) => Promise<boolean>;
+  /** Current recorded-traffic store (used by diff_identity tool). */
+  traffic?: Traffic | null;
 }
 
 // The reference engine runs ONE planner loop + N persistent worker loops,
@@ -321,6 +325,16 @@ export class Engine {
       }
       if (this.aborted) return this.stopping ? "stopped" : "done";
 
+      try {
+        const budget = await sessionBudget(this.d.pool, this.d.task);
+        if (budget.exhausted) {
+          await this.finish("timeout", budget.exhausted);
+          return "done";
+        }
+      } catch {
+        /* budget lookup is best-effort; the session-level cap still applies */
+      }
+
       // A root task with children is an orchestrator: the configured scan budget
       // belongs to the child tasks, so lift the root cap as soon as any child exists.
       if (this.d.task.parentTaskId === null && this.maxRunMs > 0) {
@@ -552,7 +566,13 @@ export class Engine {
     for (let attempt = 0; attempt < Math.max(1, this.llm.length); attempt++) {
       const llm = this.current();
       if (!llm) return null;
-      const planner = new Planner({ provider: llm.provider, workDir: this.ensureRunDir(0), opsec: this.opsec });
+      const planner = new Planner({
+        provider: llm.provider,
+        workDir: this.ensureRunDir(0),
+        opsec: this.opsec,
+        traffic: this.d.traffic,
+        startTask: this.d.startTask,
+      });
       try {
         const res = await planner.plan({
           taskId: this.d.task.id,
@@ -614,6 +634,7 @@ export class Engine {
           await this.store.setIntentState(intent.id, "done");
           break;
         case "max_turns":
+        case "max_tokens":
         case "timeout":
           await this.store.setIntentState(intent.id, "exhausted");
           break;
@@ -668,7 +689,13 @@ export class Engine {
     for (let attempt = 0; attempt < Math.max(1, this.llm.length); attempt++) {
       const llm = this.current();
       if (!llm) break;
-      const worker = new Worker({ provider: llm.provider, opsec: this.opsec, proxyEnv: this.d.proxyEnv });
+      const worker = new Worker({
+        provider: llm.provider,
+        opsec: this.opsec,
+        proxyEnv: this.d.proxyEnv,
+        traffic: this.d.traffic,
+        startTask: this.d.startTask,
+      });
       try {
         const res = await worker.execute({
           taskId: this.d.task.id,

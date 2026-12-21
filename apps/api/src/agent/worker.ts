@@ -5,7 +5,11 @@ import { dirname } from "node:path";
 import type { ExplorationStore, Node } from "../db/exploration.js";
 import { ToolSet, type WriteCounts } from "./toolset.js";
 import { captureRun, type Emit, type RunOutcome } from "./capture.js";
+import { sessionBudget } from "./budget.js";
+import { getTask } from "../db/tasks.js";
+import type { Traffic } from "../subsystems/traffic/store.js";
 import { constraintBlock, renderGraphOverview, renderIntentTask, workerSystem, WORKER_WRAPUP_MESSAGE } from "./prompts.js";
+import { isLeanMode, LEAN_WORKER_TOOL_NAMES } from "./lean.js";
 import {
   finishWorkerSession,
   openWorkerSession,
@@ -35,6 +39,10 @@ export interface WorkerDeps {
    * is on. Resolved per execute() so a mid-task toggle takes effect.
    */
   proxyEnv?: () => Record<string, string>;
+  /** Recorded-traffic store for diff_identity. */
+  traffic?: Traffic | null;
+  /** Starts a delegated child task (Engine passes Manager.start). */
+  startTask?: (id: number) => Promise<boolean>;
 }
 
 export interface ExecuteOptions {
@@ -92,23 +100,45 @@ export class Worker {
       targetUrl: intentTargetUrl(opts.intent.payload),
       notify: opts.notify,
       notifyFinding: opts.notifyFinding,
+      traffic: this.d.traffic,
+      startTask: this.d.startTask,
     });
     const sys = workerSystem(opts.runDir, this.d.opsec) + (await constraintBlock(opts.pool, opts.store.id));
     const overview = await ts.graphOverviewData();
     const input = renderIntentTask({ id: opts.intent.id, payload: opts.intent.payload }) + renderGraphOverview(overview);
+    const task = await getTask(opts.pool, opts.taskId);
+    const budget = task ? await sessionBudget(opts.pool, task, opts.intent.id) : null;
+    if (budget?.exhausted) {
+      return {
+        reason: "max_tokens",
+        writes: ts.writes,
+        outcome: {
+          reason: "max_tokens",
+          text: budget.exhausted,
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          turns: 0,
+          error: budget.exhausted,
+        },
+      };
+    }
     const checkpoint = await openWorkerSession(opts.pool, opts.taskId, opts.store.id, opts.intent.id, worker);
     const resumeInput = checkpoint.resumed && checkpoint.messages.length > 0
       ? "继续上次因服务重启中断的同一意图。请先查看已有对话与工具结果，确认哪些步骤已完成；对标记为中断的工具调用，先检查目标现场再决定是否重试，避免重复写操作或副作用，然后继续完成意图。"
       : input;
 
     const proxyEnv = this.d.proxyEnv?.() ?? {};
+    const lean = isLeanMode();
+    const allTools = ts.workerTools();
+    const activeTools = lean ? allTools.filter((t) => LEAN_WORKER_TOOL_NAMES.has(t.name)) : allTools;
     const session = new Session({
       provider: this.d.provider,
       systemPrompt: sys,
-      tools: ts.workerTools(),
+      tools: activeTools,
       initialMessages: checkpoint.messages,
       sessionId: checkpoint.sessionKey,
-      maxTurns: WORKER_MAX_TURNS,
+      maxTurns: budget?.maxTurns != null ? Math.max(1, Math.min(WORKER_MAX_TURNS, Math.floor(budget.maxTurns))) : WORKER_MAX_TURNS,
+      maxTotalTokens: budget?.maxTokens ?? 0,
+      toolResultLimit: lean ? 8000 : 0,
       maxDuration: WORKER_RUN_SECONDS * 1000,
       wrapupMessage: WORKER_WRAPUP_MESSAGE,
       signal: opts.signal,

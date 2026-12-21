@@ -73,6 +73,17 @@ export function taskMetaRoutes(app: FastifyInstance, deps: TaskMetaDeps): void {
       if (wc === null || wc < 0 || wc > 50) return writeErr(reply, 400, "worker_count out of range");
       patch.workerCount = wc;
     }
+    for (const [snake, camel, field] of [
+      ["budget_tokens", "budgetTokens", "budgetTokens"],
+      ["budget_turns", "budgetTurns", "budgetTurns"],
+      ["intent_budget_tokens", "intentBudgetTokens", "intentBudgetTokens"],
+      ["intent_budget_turns", "intentBudgetTurns", "intentBudgetTurns"],
+    ] as const) {
+      if (b[snake] === undefined && b[camel] === undefined) continue;
+      const v = num(b[snake] ?? b[camel]);
+      if (v === null || v < 0) return writeErr(reply, 400, `${snake} must be a non-negative integer`);
+      patch[field] = Math.trunc(v);
+    }
     if (Object.keys(patch).length === 0) return writeErr(reply, 400, "no fields to update");
     const t = await updateMetadata(pool, id, patch);
     if (!t) return writeErr(reply, 404, "task not found");

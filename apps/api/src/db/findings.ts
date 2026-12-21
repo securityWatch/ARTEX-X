@@ -20,6 +20,10 @@ export interface Finding {
   assetIds: number[];
   status: string;
   report: string;
+  verificationStatus: string;
+  verificationNote: string;
+  proofQuote: string;
+  poeLevel: number;
   createdAt: Date;
 }
 
@@ -33,6 +37,10 @@ export interface NewFinding {
   evidence: string;
   worker: string;
   assetIds: number[];
+  verificationStatus?: string;
+  verificationNote?: string;
+  proofQuote?: string;
+  poeLevel?: number;
 }
 
 export interface FindingRow extends QueryResultRow {
@@ -48,11 +56,15 @@ export interface FindingRow extends QueryResultRow {
   asset_ids: number[] | null;
   status: string;
   report: string;
+  verification_status: string;
+  verification_note: string;
+  proof_quote: string;
+  poe_level: number;
   created_at: Date;
 }
 
 export const FINDING_COLS = `id, task_id, node_id, vulnclass, name, severity, summary, evidence, worker,
-  asset_ids, status, report, created_at`;
+  asset_ids, status, report, verification_status, verification_note, proof_quote, poe_level, created_at`;
 
 export function mapFinding(r: FindingRow): Finding {
   return {
@@ -68,6 +80,10 @@ export function mapFinding(r: FindingRow): Finding {
     assetIds: (r.asset_ids ?? []).map((a) => toNum(a)),
     status: r.status,
     report: r.report,
+    verificationStatus: r.verification_status ?? "unverified",
+    verificationNote: r.verification_note ?? "",
+    proofQuote: r.proof_quote ?? "",
+    poeLevel: r.poe_level ?? 0,
     createdAt: r.created_at,
   };
 }
@@ -76,8 +92,9 @@ export function mapFinding(r: FindingRow): Finding {
 export async function insertFinding(pool: Pool, f: NewFinding): Promise<number> {
   const row = await queryOne<{ id: string }>(
     pool,
-    `INSERT INTO findings(task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb) RETURNING id`,
+    `INSERT INTO findings(task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids,
+                          verification_status, verification_note, proof_quote, poe_level)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13) RETURNING id`,
     [
       f.taskId,
       f.nodeId,
@@ -88,6 +105,10 @@ export async function insertFinding(pool: Pool, f: NewFinding): Promise<number> 
       cleanText(f.evidence),
       cleanText(f.worker),
       JSON.stringify(cleanJson(f.assetIds ?? [])),
+      cleanText(f.verificationStatus ?? "unverified"),
+      cleanText(f.verificationNote ?? ""),
+      cleanText(f.proofQuote ?? ""),
+      f.poeLevel ?? 0,
     ],
   );
   return toNum(row?.id);

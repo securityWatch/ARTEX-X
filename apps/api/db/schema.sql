@@ -527,6 +527,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     task_kind      TEXT NOT NULL DEFAULT 'root',
     task_depth     INTEGER NOT NULL DEFAULT 1,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
+    budget_tokens INTEGER NOT NULL DEFAULT 0,
+    budget_turns INTEGER NOT NULL DEFAULT 0,
+    intent_budget_tokens INTEGER NOT NULL DEFAULT 0,
+    intent_budget_turns INTEGER NOT NULL DEFAULT 0,
     no_result_seconds INTEGER NOT NULL DEFAULT 0,
     no_result_min_findings INTEGER NOT NULL DEFAULT 1,
     no_result_min_severity TEXT NOT NULL DEFAULT '',
@@ -569,6 +573,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
 -- Global asset reuse is opt-in, including for pre-existing tasks.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_global_assets BOOLEAN NOT NULL DEFAULT false;
+-- Optional per-task and per-intent token/turn caps (0 = use env defaults).
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_turns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS intent_budget_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS intent_budget_turns INTEGER NOT NULL DEFAULT 0;
 -- 任务级 Worker 运行数量;0=用全局默认(settings.workers)。补旧库。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker_count INTEGER NOT NULL DEFAULT 0;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
@@ -772,6 +781,41 @@ CREATE TABLE IF NOT EXISTS task_decoy_paths (
     UNIQUE (root_task_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_task_decoy_paths_root ON task_decoy_paths(root_task_id);
+
+-- Human-in-the-loop temporary egress allow: scope blocks stay hard, but an
+-- operator can approve one host:port for a limited time (deduped while pending).
+CREATE TABLE IF NOT EXISTS egress_approvals (
+    id            BIGSERIAL PRIMARY KEY,
+    root_task_id  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host          TEXT NOT NULL,
+    port          INTEGER NOT NULL DEFAULT 0,
+    reason        TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending','allowed','denied','expired')),
+    ttl_seconds   INTEGER NOT NULL DEFAULT 1800,
+    decided_by    TEXT NOT NULL DEFAULT '',
+    decided_at    TIMESTAMPTZ,
+    expires_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_egress_approvals_pending ON egress_approvals(root_task_id, status, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_approvals_pending ON egress_approvals(root_task_id, host, port)
+    WHERE status='pending';
+
+-- Long-lived agent memory, shared at task-tree / company / global scope.
+CREATE TABLE IF NOT EXISTS agent_memories (
+    id             BIGSERIAL PRIMARY KEY,
+    scope          TEXT NOT NULL CHECK (scope IN ('global','company','task')),
+    root_task_id   BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    company_id     BIGINT REFERENCES companies(id) ON DELETE CASCADE,
+    key            TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    tags           JSONB NOT NULL DEFAULT '[]',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_agent_memories_scope ON agent_memories(scope, (COALESCE(root_task_id,0)), (COALESCE(company_id,0)), updated_at DESC);
 
 DROP TRIGGER IF EXISTS trg_task_asset_links_upd ON task_asset_links;
 CREATE TRIGGER trg_task_asset_links_upd BEFORE UPDATE ON task_asset_links
@@ -1266,12 +1310,20 @@ CREATE TABLE IF NOT EXISTS findings (
     -- 漏洞详细报告(Markdown)；默认空,仅详情页读取/展示,不进列表接口以免 payload 膨胀。
     report      TEXT NOT NULL DEFAULT '',
     report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
+    verification_note   TEXT NOT NULL DEFAULT '',
+    proof_quote         TEXT NOT NULL DEFAULT '',
+    poe_level           INTEGER NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS proof_quote TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS poe_level INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
@@ -1342,6 +1394,23 @@ CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
 );
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_order ON finding_traffic_bindings(finding_id, position, id);
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_snapshot ON finding_traffic_bindings(snapshot_id);
+
+-- Out-of-band callback listener (ARTEX_X_OAST=1). Callback URLs embed the root
+-- task id and a random token; poll rows to confirm blind SSRF/XXE/OOB feedback.
+CREATE TABLE IF NOT EXISTS oast_callbacks (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    token          TEXT NOT NULL,
+    method         TEXT NOT NULL DEFAULT '',
+    path           TEXT NOT NULL DEFAULT '',
+    query          TEXT NOT NULL DEFAULT '',
+    headers        JSONB NOT NULL DEFAULT '{}',
+    body           TEXT NOT NULL DEFAULT '',
+    remote_addr    TEXT NOT NULL DEFAULT '',
+    body_truncated BOOLEAN NOT NULL DEFAULT false,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_oast_callbacks_token ON oast_callbacks(task_id, token, id DESC);
 
 -- =====================================================================
 -- M. 后端日志持久化

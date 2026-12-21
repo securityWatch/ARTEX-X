@@ -69,6 +69,16 @@ export function taskRoutes(app: FastifyInstance, deps: TaskRoutesDeps): void {
       goal,
       workerCount: num(body.worker_count) ?? num(body.workerCount) ?? parent?.workerCount ?? tpl?.workerCount ?? 0,
       timeoutSeconds: num(body.timeout_seconds) ?? num(body.timeoutSeconds) ?? 0,
+      budgetTokens: Math.max(0, Math.trunc(num(body.budget_tokens) ?? num(body.budgetTokens) ?? parent?.budgetTokens ?? 0)),
+      budgetTurns: Math.max(0, Math.trunc(num(body.budget_turns) ?? num(body.budgetTurns) ?? parent?.budgetTurns ?? 0)),
+      intentBudgetTokens: Math.max(
+        0,
+        Math.trunc(num(body.intent_budget_tokens) ?? num(body.intentBudgetTokens) ?? parent?.intentBudgetTokens ?? 0),
+      ),
+      intentBudgetTurns: Math.max(
+        0,
+        Math.trunc(num(body.intent_budget_turns) ?? num(body.intentBudgetTurns) ?? parent?.intentBudgetTurns ?? 0),
+      ),
       llmProfileId: num(body.llm_profile_id) ?? num(body.llmProfileId) ?? parent?.llmProfileId ?? null,
       coverageEnabled:
         body.coverage_enabled === undefined ? (parent?.coverageEnabled ?? true) : !!body.coverage_enabled,

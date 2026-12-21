@@ -185,6 +185,31 @@ export function urlAllowed(policy: RequestPolicy, url: URL): boolean {
   return true;
 }
 
+/** Return a copy of a policy widened only for explicitly human-approved URLs
+ *  (host + effective port). Other hosts, ports and all write/control rules stay
+ *  unchanged. */
+export function extendPolicyWithEgress(policy: RequestPolicy, urls: readonly URL[]): RequestPolicy {
+  const next: RequestPolicy = {
+    ...policy,
+    exactHosts: new Set(policy.exactHosts),
+    rootDomains: [...policy.rootDomains],
+    cidrs: [...policy.cidrs],
+    allowedPorts: new Map(Array.from(policy.allowedPorts, ([h, ps]) => [h, new Set(ps)])),
+    writeRules: [...policy.writeRules],
+  };
+  for (const u of urls) {
+    if (!["http:", "https:"].includes(u.protocol)) continue;
+    const h = u.hostname.toLowerCase().replace(/\[|\]/g, "");
+    if (!h) continue;
+    next.exactHosts.add(h);
+    const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    const ports = next.allowedPorts.get(h) ?? new Set<number>();
+    ports.add(port);
+    next.allowedPorts.set(h, ports);
+  }
+  return next;
+}
+
 function pathMatches(rulePath: string, actual: string): boolean {
   const a = rulePath || "/";
   const b = actual || "/";

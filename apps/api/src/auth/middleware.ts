@@ -35,6 +35,9 @@ export function registerBasicAuthHook(app: FastifyInstance, gate: BasicAuthGate)
     const cfg = gate.snapshot();
     const path = pathOf(req);
     if (!cfg.enabled || (req.method === "OPTIONS" && path.startsWith("/api/"))) return;
+    // /mcp has its own API-token + source-allowlist gate; MCP clients cannot
+    // complete an interactive Basic Auth challenge.
+    if (path === "/mcp") return;
 
     reply.header("Cache-Control", "no-store");
     if (await gate.validCookie(req)) return;

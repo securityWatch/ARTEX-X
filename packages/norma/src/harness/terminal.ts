@@ -2,6 +2,7 @@
 export type TerminalReason =
   | "completed"
   | "max_turns"
+  | "max_tokens"
   | "timeout"
   | "model_error"
   | "blocking_limit"
@@ -32,5 +33,5 @@ export function isFailure(reason: TerminalReason): boolean {
 // Reasons that indicate the run hit a ceiling and may be resumable / worth a
 // settlement (wrap-up) round.
 export function needsSettlement(reason: TerminalReason): boolean {
-  return reason === "max_turns" || reason === "timeout" || reason === "blocking_limit";
+  return reason === "max_turns" || reason === "max_tokens" || reason === "timeout" || reason === "blocking_limit";
 }

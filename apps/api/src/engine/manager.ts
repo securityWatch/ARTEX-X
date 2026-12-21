@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import type { AppConfig } from "../config.js";
 import type { Broadcaster } from "../streaming/broadcaster.js";
+import type { Traffic } from "../subsystems/traffic/store.js";
 import { getTask, listResumableTasks, settleInterruptedRunSegment } from "../db/tasks.js";
 import { Engine } from "./engine.js";
 
@@ -15,6 +16,8 @@ export interface ManagerDeps {
   broadcaster: Broadcaster;
   /** Extra Bash env for workers (traffic-capture proxy); see EngineDeps.proxyEnv. */
   proxyEnv?: () => Record<string, string>;
+  /** Current recorded-traffic store (used by diff_identity tool). */
+  traffic?: () => Traffic | null;
 }
 
 export class Manager {
@@ -94,6 +97,7 @@ export class Manager {
       broadcaster: this.d.broadcaster,
       proxyEnv: this.d.proxyEnv,
       startTask: (childId) => this.start(childId),
+      traffic: this.d.traffic?.() ?? null,
     });
     this.engines.set(taskId, engine);
     const run = engine.run().finally(() => {

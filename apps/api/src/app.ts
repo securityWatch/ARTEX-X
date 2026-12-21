@@ -40,7 +40,9 @@ import { commandRoutes } from "./routes/commands.js";
 import { notifyRoutes } from "./routes/notify.js";
 import { skillsRoutes } from "./routes/skills.js";
 import { mcpRoutes } from "./routes/mcp.js";
+import { mcpServerRoutes } from "./routes/mcpServer.js";
 import { interceptRoutes } from "./routes/intercept.js";
+import { egressApprovalRoutes } from "./routes/egressApprovals.js";
 import { intelligenceRoutes } from "./routes/intelligence.js";
 import { systemRoutes } from "./routes/system.js";
 import { syncRoutes } from "./routes/sync.js";
@@ -68,6 +70,7 @@ import { recoverFindingRetests } from "./db/findingRetests.js";
 import { Traffic } from "./subsystems/traffic/store.js";
 import { TrafficManager } from "./subsystems/traffic/manager.js";
 import { EvidenceStore } from "./subsystems/evidence/store.js";
+import { getOastService } from "./subsystems/oast/service.js";
 import { ArchiveWorker } from "./subsystems/archive/worker.js";
 import { ProxyPoolWorker } from "./subsystems/proxy/worker.js";
 import { join } from "node:path";
@@ -110,12 +113,6 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
   // trafficManager is assigned once the lazily-opened store exists below; the
   // closure lets the engine read the live proxy env per worker execution.
   let trafficManager: TrafficManager | null = null;
-  const manager = new Manager({
-    pool: deps.pool,
-    config,
-    broadcaster,
-    proxyEnv: () => trafficManager?.workerEnv() ?? {},
-  });
 
   // Traffic store: injected for tests, otherwise opened lazily under
   // <dataDir>/traffic on the first traffic request so unrelated suites never
@@ -133,11 +130,25 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
     }
     return trafficStore ?? null;
   };
+  const manager = new Manager({
+    pool: deps.pool,
+    config,
+    broadcaster,
+    proxyEnv: () => trafficManager?.workerEnv() ?? {},
+    traffic: getTraffic,
+  });
 
   // Evidence store copies finding-cited traffic bodies into <dataDir>/evidence
   // (content-addressed blobs) so findings survive traffic deletion. It reads the
   // lazily-opened traffic store above only at bind time.
   const evidenceStore = new EvidenceStore(deps.pool, getTraffic, join(config.dataDir, "evidence"));
+  const oastService = getOastService(deps.pool);
+  try {
+    await oastService.start();
+    if (oastService.enabled) app.log.info({ publicUrl: oastService.publicUrl }, "OAST callback listener started");
+  } catch (err) {
+    app.log.warn({ err }, "OAST callback listener 启动失败，已忽略");
+  }
 
   // Live MITM recording proxy (mirrors server/manager.go traffic). Off unless the
   // traffic_capture setting is enabled; started at boot below when it is, and
@@ -185,6 +196,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
     proxyPoolWorker.stop();
     await manager.shutdown();
     if (trafficManager) await trafficManager.stop();
+    await oastService.stop();
     if (ownsTraffic && trafficStore) trafficStore.close();
   });
 
@@ -283,9 +295,11 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
   await app.register((i) => notifyRoutes(i, { pool: deps.pool }));
   await app.register((i) => skillsRoutes(i, { pool: deps.pool, config }));
   await app.register((i) => mcpRoutes(i, { pool: deps.pool, gate }));
+  await app.register((i) => mcpServerRoutes(i, { pool: deps.pool, manager }));
 
   // Tool-call intercept rules, asset blocklists, and the ask-approval queue.
   await app.register((i) => interceptRoutes(i, { pool: deps.pool }));
+  await app.register((i) => egressApprovalRoutes(i, { pool: deps.pool }));
 
   // Small odds-and-ends: /api/gc, /api/audit, /api/active.
   await app.register((i) => miscRoutes(i, { pool: deps.pool, manager }));

@@ -1,5 +1,6 @@
 import type { Pool } from "pg";
 import type { CoreTool, ToolContext, ToolResult } from "@artex-x/norma";
+import type { Traffic } from "../subsystems/traffic/store.js";
 import { builtinTools } from "@artex-x/norma";
 import type { ExplorationStore, Node } from "../db/exploration.js";
 import { countAssets, insertAssets, listAssets, type AssetInput, type AssetType } from "../db/assets.js";
@@ -9,7 +10,7 @@ import { addConstraint, type ConstraintKind } from "../db/constraints.js";
 import { checkDiscoveryScope, reportAssetDiscoveries } from "../db/discovery.js";
 import { reportDiscovery } from "../db/discovery.js";
 import { listBlackboard, writeBlackboard } from "../db/blackboard.js";
-import { getTask } from "../db/tasks.js";
+import { createTaskWithExploration, getTask, inheritTaskContext } from "../db/tasks.js";
 import { findPlaybook, renderAllPlaybooks, renderPlaybook, renderPlaybookIndex } from "./playbooks.js";
 import { computeCoverage } from "./coverage.js";
 import { nucleiScan } from "./checks/nuclei.js";
@@ -20,11 +21,20 @@ import {
   checkBashRequest,
   extractHiddenDecoyPaths,
   extractHttpUrls,
+  extendPolicyWithEgress,
   looksLikeDecoyFinding,
   matchDecoyPathInEvidence,
   urlAllowed,
   type RequestPolicy,
 } from "./request-policy.js";
+import { tarpitDetector } from "./tarpit.js";
+import { verifyFindingEvidence } from "./finding-verification.js";
+import { getOastService } from "../subsystems/oast/service.js";
+import { compareIdentityExchanges } from "./diff-identity.js";
+import { recallMemories, saveMemory } from "../db/memory.js";
+import { searchVulnIntel, VULN_CATALOG_VERSION } from "./vuln-lookup.js";
+import { noiseGovernor } from "./noise.js";
+import { resolveEgressApproval } from "../db/egressApprovals.js";
 
 // Dual-graph write-back tools (ported from agent/toolset + tools.go/tools_insert.go).
 // A ToolSet is bound to one task's exploration store; every tool call writes to the
@@ -55,6 +65,10 @@ export interface ToolSetDeps {
   notifyGoal?: (texts: string[]) => void;
   notifyHint?: (texts: string[]) => void;
   resumeTask?: () => void;
+  /** Recorded-traffic store for diff_identity. */
+  traffic?: Traffic | null;
+  /** Starts a delegated child task (Engine passes Manager.start). */
+  startTask?: (id: number) => Promise<boolean>;
 }
 
 function text(content: string): ToolResult {
@@ -685,6 +699,8 @@ export class ToolSet {
           severity: str("critical/high/medium/low"),
           summary: str("一句话摘要"),
           evidence: str("可复现证据：请求/响应或命令输出"),
+          proof_quote: str("可选：从 evidence 原文中逐字摘录的响应/输出片段；提供且逐字匹配时 finding 才会标记 verified"),
+          verification_note: str("可选：验证说明"),
           intent_id: intp("产生该发现的意图 id"),
           asset_ids: arrOfInt("受影响的资产 id"),
         },
@@ -698,6 +714,9 @@ export class ToolSet {
         const vulnclass = strField(o, "vulnclass");
         const severity = strField(o, "severity") || "medium";
         const evidence = strField(o, "evidence");
+        const proofQuote = strField(o, "proof_quote");
+        const verification = verifyFindingEvidence(evidence, proofQuote);
+        const verificationNote = strField(o, "verification_note") || verification.note;
         const intentId = Number(o.intent_id) > 0 ? Number(o.intent_id) : this.d.ownerNode;
         const assetIds = numArray(o, "asset_ids");
         if (looksLikeDecoyFinding({ name, summary, evidence })) {
@@ -707,7 +726,17 @@ export class ToolSet {
         if (decoyPath) {
           return errText(`证据引用了隐藏诱饵路径 ${decoyPath}，不能作为 confirmed finding；请用 record_fact 记录为 observation。`);
         }
-        const payload: Record<string, unknown> = { name, vulnclass, severity, summary, evidence };
+        const payload: Record<string, unknown> = {
+          name,
+          vulnclass,
+          severity,
+          summary,
+          evidence,
+          verification_status: verification.status,
+          verification_note: verificationNote,
+          proof_quote: verification.proofQuote,
+          poe_level: verification.poeLevel,
+        };
         const nodeId = await this.d.store.addNode("finding", payload, 8, "confirmed", this.d.worker || "worker", assetIds);
         if (intentId > 0) await this.d.store.link(intentId, "yields", nodeId);
         const findingId = await insertFinding(this.d.pool, {
@@ -720,11 +749,273 @@ export class ToolSet {
           evidence,
           worker: this.d.worker || "worker",
           assetIds,
+          verificationStatus: verification.status,
+          verificationNote,
+          proofQuote: verification.proofQuote,
+          poeLevel: verification.poeLevel,
         });
         this.writes.findings += 1;
         this.d.notifyFinding?.(intentId, name + (summary ? "：" + summary : ""));
         this.d.notify?.();
-        return jsonResult({ finding_id: findingId, node_id: nodeId });
+        return jsonResult({
+          finding_id: findingId,
+          node_id: nodeId,
+          verification_status: verification.status,
+          verification_note: verificationNote,
+          poe_level: verification.poeLevel,
+        });
+      },
+    };
+  }
+
+  // --- planner memory tool --------------------------------------------------
+
+  private oastToken(): CoreTool {
+    return {
+      name: "oast_token",
+      description:
+        "生成 OAST 回连 token 与回调 URL（用于盲 SSRF / XXE / OOB 注入验证）。把该 URL 放进目标参数；目标请求回调后，用 oast_poll 查询是否收到回调。需服务端启用 ARTEX_X_OAST=1。",
+      inputSchema: objectSchema({}),
+      call: async (): Promise<ToolResult> => {
+        const svc = getOastService(this.d.pool);
+        if (!svc.enabled) return errText("OAST 未启用：请在服务端设置 ARTEX_X_OAST=1 并重启");
+        const rootId = await this.getRootTaskId();
+        const out = svc.tokenForTask(rootId);
+        return jsonResult({ token: out.token, url: out.url });
+      },
+    };
+  }
+
+  private oastPoll(): CoreTool {
+    return {
+      name: "oast_poll",
+      description: "轮询当前任务 OAST 回连记录。传 oast_token 生成的 token，可按 since_id 增量读取。",
+      inputSchema: objectSchema(
+        {
+          token: str("oast_token 返回的 token"),
+          since_id: intp("可选：只返回 id 大于该值的记录"),
+          limit: intp("可选：最多返回 50 条，默认 20"),
+        },
+        ["token"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const o = asRecord(input);
+        const token = strField(o, "token");
+        if (!token) return errText("token 必填");
+        const rootId = await this.getRootTaskId();
+        const since = Number(o.since_id) > 0 ? Math.trunc(Number(o.since_id)) : 0;
+        const limit = Math.min(50, Math.max(1, Math.trunc(Number(o.limit) || 20)));
+        const rows = await this.d.pool.query<Record<string, unknown>>(
+          `SELECT id, method, path, query, headers, body, remote_addr, body_truncated, created_at
+             FROM oast_callbacks
+            WHERE task_id=$1 AND token=$2 AND id>$3
+            ORDER BY id DESC LIMIT $4`,
+          [rootId, token, since, limit],
+        );
+        return jsonResult({ callbacks: rows.rows });
+      },
+    };
+  }
+
+  private diffIdentity(): CoreTool {
+    return {
+      name: "diff_identity",
+      description:
+        "比较两条已录制流量在相同端点下的状态码、响应体和 JSON 字段差异，用于 BOLA/IDOR 的身份差异初筛（同一 URL、两个不同身份上下文、均成功但响应不同）。只输出 deterministic diff，不把差异直接当 confirmed 漏洞。",
+      inputSchema: objectSchema(
+        {
+          left_traffic_id: str("身份 A 的流量 ID"),
+          right_traffic_id: str("身份 B 的流量 ID"),
+        },
+        ["left_traffic_id", "right_traffic_id"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const o = asRecord(input);
+        const left = strField(o, "left_traffic_id");
+        const right = strField(o, "right_traffic_id");
+        if (!left || !right) return errText("left_traffic_id 与 right_traffic_id 必填");
+        if (!this.d.traffic) return errText("traffic store 不可用");
+        let ex: ReturnType<Traffic["readEvidence"]>;
+        try {
+          ex = this.d.traffic.readEvidence([left, right]);
+        } catch (e) {
+          return errText(`读取流量失败: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        if (ex.length !== 2) return errText("读取流量失败: exchange not found");
+        const [a, b] = ex;
+        const toText = (bdy: Uint8Array): string => {
+          const buf = Buffer.from(bdy);
+          const n = Math.min(buf.length, 512 * 1024);
+          return buf.subarray(0, n).toString("utf8");
+        };
+        return jsonResult(
+          compareIdentityExchanges(
+            {
+              id: a!.id,
+              url: a!.url,
+              method: a!.method,
+              status: a!.status,
+              contentType: a!.contentType,
+              respText: toText(a!.respBody),
+              reqHead: a!.reqHead,
+              respHead: a!.respHead,
+              ts: a!.ts,
+            },
+            {
+              id: b!.id,
+              url: b!.url,
+              method: b!.method,
+              status: b!.status,
+              contentType: b!.contentType,
+              respText: toText(b!.respBody),
+              reqHead: b!.reqHead,
+              respHead: b!.respHead,
+              ts: b!.ts,
+            },
+          ),
+        );
+      },
+    };
+  }
+
+  private saveMemoryTool(): CoreTool {
+    return {
+      name: "save_memory",
+      description:
+        "保存长期记忆（task/company/global 三级）：任务树内共享、企业级或全局共享。用于沉淀可复用的目标信息、凭据线索、方法结论；不要保存本次临时噪声或未验证的猜测。",
+      inputSchema: objectSchema(
+        {
+          scope: str("task（默认）/company/global"),
+          key: str("记忆键，最多 200 字符"),
+          content: str("记忆正文"),
+          tags: { type: "array", items: { type: "string" }, description: "可选标签" },
+        },
+        ["key", "content"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const o = asRecord(input);
+        const task = await getTask(this.d.pool, this.d.taskId);
+        if (!task) return errText("任务不存在");
+        try {
+          const m = await saveMemory(this.d.pool, task, {
+            scope: strField(o, "scope") || "task",
+            key: strField(o, "key"),
+            content: strField(o, "content"),
+            tags: Array.isArray(o.tags) ? o.tags.map((x) => String(x)) : [],
+          });
+          return jsonResult({ id: m.id, scope: m.scope, key: m.key, updated_at: m.updatedAt });
+        } catch (err) {
+          return errText(err instanceof Error ? err.message : String(err));
+        }
+      },
+    };
+  }
+
+  private recallMemoriesTool(): CoreTool {
+    return {
+      name: "recall_memories",
+      description: "检索当前任务可见的长期记忆（global + 当前企业 + 当前任务树），按关键词匹配 key/content/tags。",
+      inputSchema: objectSchema({
+        query: str("关键词"),
+        scope: str("可选：task/company/global"),
+        limit: intp("返回数量，默认 10，最大 50"),
+      }),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const o = asRecord(input);
+        const task = await getTask(this.d.pool, this.d.taskId);
+        if (!task) return errText("任务不存在");
+        try {
+          const rows = await recallMemories(this.d.pool, task, {
+            query: strField(o, "query"),
+            scope: strField(o, "scope"),
+            limit: Math.trunc(Number(o.limit) || 10),
+          });
+          return jsonResult({ memories: rows });
+        } catch (err) {
+          return errText(err instanceof Error ? err.message : String(err));
+        }
+      },
+    };
+  }
+
+  private delegateTaskTool(): CoreTool {
+    return {
+      name: "delegate_task",
+      description:
+        "把一个独立子目标委派为子任务（带独立探索图和 worker，继承当前任务/企业上下文）。适合并行验证一个独立攻击面或复测方向；最多 3 层任务层级。",
+      inputSchema: objectSchema(
+        {
+          goal: str("子任务的最终目标，必须具体可核验"),
+          description: str("子任务描述，缺省同 goal"),
+          name: str("子任务名称"),
+          timeout_seconds: intp("可选：子任务超时秒数，0=继承/默认"),
+          worker_count: intp("可选：子任务并发 worker 数"),
+        },
+        ["goal"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const o = asRecord(input);
+        const goal = strField(o, "goal");
+        if (!goal) return errText("goal 必填");
+        const parent = await getTask(this.d.pool, this.d.taskId);
+        if (!parent) return errText("父任务不存在");
+        const depth = (parent.taskDepth ?? 1) + 1;
+        if (depth > 3) return errText("任务层级最多 3 层，不能继续委派");
+        try {
+          const child = await createTaskWithExploration(this.d.pool, {
+            name: strField(o, "name"),
+            description: strField(o, "description") || goal,
+            goal,
+            parentTaskId: parent.id,
+            rootTaskId: parent.rootTaskId ?? parent.id,
+            taskKind: parent.taskKind === "root" ? "child" : "pivot",
+            taskDepth: depth,
+            workerCount: Math.max(0, Math.trunc(Number(o.worker_count) ?? 0)) || parent.workerCount,
+            timeoutSeconds: Math.max(0, Math.trunc(Number(o.timeout_seconds) ?? 0)) || parent.timeoutSeconds,
+            coverageEnabled: parent.coverageEnabled,
+            shareGlobalAssets: parent.shareGlobalAssets,
+            companyId: parent.companyId,
+            categoryId: parent.categoryId,
+          });
+          await inheritTaskContext(this.d.pool, child.id, parent.id);
+          let started = false;
+          try {
+            started = (await this.d.startTask?.(child.id)) ?? false;
+          } catch {
+            started = false;
+          }
+          this.d.notify?.();
+          return jsonResult({
+            task_id: String(child.id),
+            task_kind: child.taskKind,
+            task_depth: child.taskDepth,
+            started,
+          });
+        } catch (err) {
+          return errText(err instanceof Error ? err.message : String(err));
+        }
+      },
+    };
+  }
+
+  private vulnLookupTool(): CoreTool {
+    return {
+      name: "vuln_lookup",
+      description:
+        "检索随服务内置的 CISA KEV 已知被利用漏洞快照（离线），按 CVE、厂商、产品、名称、描述匹配。用于先查漏洞情报再构造验证，不要只凭记忆猜 CVE。",
+      inputSchema: objectSchema(
+        {
+          query: str("CVE 编号、厂商/产品名、漏洞名称或关键词"),
+          limit: intp("返回数量，默认 8，最大 50"),
+        },
+        ["query"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const o = asRecord(input);
+        const query = strField(o, "query");
+        if (!query) return errText("query 必填");
+        const limit = Math.min(50, Math.max(1, Math.trunc(Number(o.limit) || 8)));
+        return jsonResult({ catalog_version: VULN_CATALOG_VERSION, matches: searchVulnIntel(query, limit) });
       },
     };
   }
@@ -1033,9 +1324,13 @@ export class ToolSet {
       // 注意：planner 不暴露 add_hint。hint 是「人/主 agent 手动留给 worker 的便签」，
       // 由 planner 生成会变成游离节点污染探索图起点（对齐参考 PlannerTools）。
       this.recordDigest(),
+      this.recallMemoriesTool(),
+      this.saveMemoryTool(),
+      this.vulnLookupTool(),
       this.boardReadTool(),
       this.boardWriteTool(),
       this.reportDiscoveryTool(),
+      this.delegateTaskTool(),
       ...builtinTools().filter((t) => ["Read", "LS", "Glob", "Grep", "Bash"].includes(t.name)),
     ].map((t) => this.withRequestGuard(t));
   }
@@ -1207,6 +1502,16 @@ export class ToolSet {
           /* decoy capture is best-effort and must not disturb the tool result */
         }
         try {
+          if (["Bash", "nuclei_scan", "iis_path_equiv_disclose", "iis2bleed_probe"].includes(t.name)) {
+            const o = asRecord(input);
+            const text = strField(o, "command") || strField(o, "target") || strField(o, "base") || "";
+            const urls = extractHttpUrls(text);
+            if (urls.length) tarpitDetector(await this.getRootTaskId()).record(urls.map(String), res.content);
+          }
+        } catch {
+          /* tarpit detection is best-effort */
+        }
+        try {
           const base = await this.resolveEndpointBase();
           await this.captureEndpointsFrom(res.content, base);
         } catch {
@@ -1262,19 +1567,53 @@ export class ToolSet {
   private async checkToolRequest(name: string, input: unknown): Promise<string | null> {
     const policy = await this.getRequestPolicy();
     const o = asRecord(input);
-    if (name === "Bash") return checkBashRequest(strField(o, "command"), policy);
+    let urls: URL[] = [];
+    let blocked: string | null = null;
+    let command = "";
+    if (name === "Bash") {
+      command = strField(o, "command");
+      blocked = checkBashRequest(command, policy);
+      urls = extractHttpUrls(command);
+    }
     if (name === "nuclei_scan") {
-      const urls = extractHttpUrls(strField(o, "target"));
+      urls = extractHttpUrls(strField(o, "target"));
       if (urls.length === 0) return "invalid nuclei target URL";
-      if (!urls.some((u) => urlAllowed(policy, u))) return "out-of-scope nuclei target";
-      return null;
+      if (!urls.some((u) => urlAllowed(policy, u))) blocked = "out-of-scope nuclei target";
     }
     if (name === "iis_path_equiv_disclose" || name === "iis2bleed_probe") {
-      const urls = extractHttpUrls(strField(o, "base"));
+      urls = extractHttpUrls(strField(o, "base"));
       if (urls.length === 0) return "invalid IIS target URL";
-      if (!urls.some((u) => urlAllowed(policy, u))) return "out-of-scope IIS target";
-      return null;
+      if (!urls.some((u) => urlAllowed(policy, u))) blocked = "out-of-scope IIS target";
     }
+    // Scope failures are eligible for a human temporary approval. Control-plane,
+    // write-method, redirect and token/scope-spoofing blocks are never eligible.
+    if (
+      blocked &&
+      urls.length > 0 &&
+      /^(?:out-of-scope URL|out-of-scope port|out-of-scope IP|out-of-scope nuclei target|out-of-scope IIS target)/.test(blocked)
+    ) {
+      const decision = await resolveEgressApproval(this.d.pool, this.d.taskId, urls);
+      if (decision.allowed) {
+        const extended = extendPolicyWithEgress(policy, urls);
+        if (name === "Bash") {
+          blocked = checkBashRequest(command, extended);
+        } else if (name === "nuclei_scan" && !urls.some((u) => urlAllowed(extended, u))) {
+          blocked = "out-of-scope nuclei target";
+        } else if (
+          (name === "iis_path_equiv_disclose" || name === "iis2bleed_probe") &&
+          !urls.some((u) => urlAllowed(extended, u))
+        ) {
+          blocked = "out-of-scope IIS target";
+        } else {
+          blocked = null;
+        }
+      } else if (decision.pendingIds.length > 0) {
+        return `${blocked}; 已申请人工出口审批 ${decision.pendingIds.map((id) => "#" + id).join(", ")}，等待批准后重试`;
+      }
+    }
+    if (blocked) return blocked;
+    const tarpit = tarpitDetector(await this.getRootTaskId()).check(urls.map(String));
+    if (tarpit) return tarpit;
     return null;
   }
 
@@ -1292,7 +1631,31 @@ export class ToolSet {
         } catch {
           return errText("blocked by task request policy: policy check failed");
         }
-        return orig.call(t, input, ctx);
+        const o = asRecord(input);
+        const inputText =
+          t.name === "Bash"
+            ? strField(o, "command")
+            : t.name === "nuclei_scan"
+              ? strField(o, "target")
+              : strField(o, "base");
+        const urls = extractHttpUrls(inputText).map(String);
+        let lease: { release: (result: string) => void } | null = null;
+        if (urls.length > 0) {
+          try {
+            const gov = noiseGovernor(await this.getRootTaskId());
+            if (gov) lease = await gov.acquire(urls, ctx.signal);
+          } catch (err) {
+            return errText(`noise governor: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        try {
+          const res = await orig.call(t, input, ctx);
+          lease?.release(res.content);
+          return res;
+        } catch (err) {
+          lease?.release("error");
+          throw err;
+        }
       },
     };
   }
@@ -1329,11 +1692,18 @@ export class ToolSet {
       ...this.goalReadTools(),
       this.recordFact(),
       this.reportFinding(),
+      this.oastToken(),
+      this.oastPoll(),
+      this.diffIdentity(),
+      this.saveMemoryTool(),
+      this.recallMemoriesTool(),
+      this.vulnLookupTool(),
       this.insertAssetsTool(),
       this.addTaskScopeTool(),
       this.boardReadTool(),
       this.boardWriteTool(),
       this.reportDiscoveryTool(),
+      this.delegateTaskTool(),
       // Specialised detection checks + guarded nuclei executor. The engine/rules
       // and the model decide WHICH to invoke; nuclei_scan refuses to run without
       // an explicit -id/-tags selection (see checks/nuclei.ts).

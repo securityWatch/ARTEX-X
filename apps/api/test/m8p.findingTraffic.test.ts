@@ -146,6 +146,10 @@ function findingRow(over: Record<string, unknown> = {}) {
     asset_ids: [],
     status: "pending",
     report: "",
+    verification_status: "unverified",
+    verification_note: "",
+    proof_quote: "",
+    poe_level: 0,
     created_at: new Date(0),
     ...over,
   };
@@ -173,7 +177,7 @@ function makeStubPool() {
       settings.set(key, val);
       return { rows: [], rowCount: 1 };
     }
-    if (t.includes("asset_ids, status, report, created_at FROM findings WHERE id = $1")) {
+    if (t.includes("FROM findings WHERE id = $1") && !t.includes("evidence_version")) {
       return String(params[0]) === "1" ? { rows: [findingRow()], rowCount: 1 } : empty;
     }
     if (t.startsWith("SELECT evidence_version,report_evidence_version FROM findings WHERE id = $1")) {

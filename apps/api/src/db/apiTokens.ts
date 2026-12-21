@@ -177,6 +177,23 @@ export async function listAPITokens(pool: Queryable): Promise<APIToken[]> {
   return rows.map(mapToken);
 }
 
+/** Resolves a plaintext MCP API token. Rejects revoked/expired tokens and
+ *  refreshes last_used_at. Returns null for any unknown token. */
+export async function authenticateAPIToken(pool: Queryable, plaintext: string): Promise<APIToken | null> {
+  if (!plaintext.startsWith(API_TOKEN_PREFIX)) return null;
+  const rows = await query<Record<string, unknown>>(
+    pool,
+    `SELECT ${TOKEN_COLS} FROM api_tokens WHERE token_hash=$1`,
+    [hashAPIToken(plaintext)],
+  );
+  const token = rows[0] ? mapToken(rows[0]) : null;
+  if (!token || token.revoked_at) return null;
+  if (token.expires_at && new Date(token.expires_at).getTime() <= Date.now()) return null;
+  await exec(pool, `UPDATE api_tokens SET last_used_at=now() WHERE id=$1`, [token.id]);
+  token.last_used_at = new Date().toISOString();
+  return token;
+}
+
 /** Revokes a token immediately (idempotent). Returns false when absent. */
 export async function revokeAPIToken(pool: Queryable, id: number): Promise<boolean> {
   const n = await exec(pool, `UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE id=$1`, [id]);
