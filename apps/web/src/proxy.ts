@@ -6,6 +6,10 @@ const AUTH_PAGES = ["/login", "/setup"];
 export async function proxy(request: NextRequest) {
   // Mock demo：无真实登录，放行所有页面（客户端 auth 守卫也会放行）。
   if (process.env.NEXT_PUBLIC_MOCK === "1") return NextResponse.next();
+  // MCP clients authenticate with an API token, not the browser login cookie.
+  // Pass /mcp straight to the Fastify endpoint, which enforces its own
+  // mcp_server_enabled gate, source allowlist, API token and token scopes.
+  if (request.nextUrl.pathname === "/mcp") return NextResponse.next();
 
   // Pages served by Next dev must pass the same gate as the embedded UI.
   // Only send credentials to a loopback backend; never follow redirects.
