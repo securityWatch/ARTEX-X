@@ -8,12 +8,12 @@ describe("finding evidence verification", () => {
         'HTTP/1.1 200 OK\n{"user":"alice","role":"admin"}',
         '{"user":"alice","role":"admin"}',
       ),
-    ).toMatchObject({ status: "verified", poeLevel: 2 });
+    ).toMatchObject({ status: "quote_matched", poeLevel: 2 });
   });
 
   it("allows whitespace-only differences but not invented quotes", () => {
     expect(verifyFindingEvidence("HTTP/1.1 200 OK\r\n\r\nhello   world", "hello world")).toMatchObject({
-      status: "verified",
+      status: "quote_matched",
     });
     expect(verifyFindingEvidence("HTTP/1.1 200 OK\nhello world", "admin: true")).toMatchObject({
       status: "failed",

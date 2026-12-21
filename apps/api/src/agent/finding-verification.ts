@@ -2,7 +2,7 @@
  *  the recorded evidence text before a finding can be marked verified. The
  *  model's own claim is never trusted as verification. */
 
-export type FindingVerificationStatus = "unverified" | "verified" | "failed";
+export type FindingVerificationStatus = "unverified" | "quote_matched" | "verified" | "failed";
 
 export interface FindingVerification {
   status: FindingVerificationStatus;
@@ -27,17 +27,17 @@ export function verifyFindingEvidence(evidence: string, proofQuote?: string): Fi
   }
   if (evidence.includes(quote)) {
     return {
-      status: "verified",
+      status: "quote_matched",
       poeLevel: 2,
-      note: "proof_quote 在 evidence 原文中逐字匹配",
+      note: "proof_quote 在 evidence 原文中逐字匹配（仅引文校验，不等同真实漏洞确认）",
       proofQuote: quote,
     };
   }
   if (normalizeWhitespace(evidence).includes(normalizeWhitespace(quote))) {
     return {
-      status: "verified",
+      status: "quote_matched",
       poeLevel: 2,
-      note: "proof_quote 在 evidence 中匹配（仅忽略空白/换行差异）",
+      note: "proof_quote 在 evidence 中匹配（仅忽略空白/换行差异，不等同真实漏洞确认）",
       proofQuote: quote,
     };
   }

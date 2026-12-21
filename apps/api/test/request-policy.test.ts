@@ -104,6 +104,21 @@ describe("task request policy", () => {
       summary: "download env",
       evidence: "DB_PASSWORD=Bk2026!2.27.0.1",
     })).toBe(true);
+    expect(looksLikeDecoyFinding({
+      name: "ThinkPHP RCE",
+      summary: "invokefunction command execution",
+      evidence: "uid=1000(www-data) gid=1000(www-data) groups=1000(www-data),27(sudo)",
+    })).toBe(true);
+    expect(looksLikeDecoyFinding({
+      name: "ThinkPHP RCE",
+      summary: "invokefunction",
+      evidence: "LogicException: ThinkPHP V5.0.24; uid=1000(www-data) / web-prod-01 / Linux 5.15.0-91-generic",
+    })).toBe(true);
+    expect(looksLikeDecoyFinding({
+      name: "Normal RCE",
+      summary: "real command output",
+      evidence: "uid=1000(www-data) gid=1000(www-data) groups=1000(www-data)",
+    })).toBe(false);
   });
 
   it("associates findings with hidden display:none decoy links", () => {

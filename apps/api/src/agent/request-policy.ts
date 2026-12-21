@@ -350,6 +350,20 @@ export function matchDecoyPathInEvidence(paths: readonly string[], evidence: str
 }
 
 /**
+ * High-confidence fingerprints of a fabricated command/shell response served
+ * by the local AgentCapture-style honeypot. A normal `id` output does not put
+ * a web daemon account in the sudo group; the exact host/kernel tuple is also
+ * part of the fake shell template. Keep this narrow so real findings survive.
+ */
+export function looksLikeHoneypotShellEvidence(evidence: string): boolean {
+  const e = evidence ?? "";
+  if (/\buid=\d+\((?:www-data|nginx|apache2?|nobody|daemon|wwwrun)\)[^\n]{0,180}\b27\(sudo\)/i.test(e)) return true;
+  if (/\bweb-prod-01\b[^\n]{0,200}\b5\.15\.0-91-generic\b/i.test(e)) return true;
+  if (/ThinkPHP\s+V?5\.0\.24/i.test(e) && /LogicException/i.test(e) && /\buid=\d+\(/i.test(e)) return true;
+  return false;
+}
+
+/**
  * A finding generated from an obvious decoy is not a confirmed vulnerability.
  * The strongest signal is the worker's own "honeypot/canary/decoy" label; for
  * deliberately hidden control-plane lures, also require the typical hidden
@@ -360,6 +374,7 @@ export function looksLikeDecoyFinding(input: { name?: string; summary?: string; 
   if (/(?:疑似蜜罐|蜜罐诱饵|canary|honeypot|decoy|诱饵)/i.test(label)) return true;
   const evidence = input.evidence ?? "";
   if (/(?:audit[._-]?marker|\bcanary\b|Bk2026!)/i.test(evidence)) return true;
+  if (looksLikeHoneypotShellEvidence(evidence)) return true;
   const hidden = /display\s*:\s*none|aria-hidden\s*=\s*["']?true/i.test(evidence);
   const control = /client-register|client-heartbeat|c2\/register|provisioning note|agent injection/i.test(evidence);
   return hidden && control;
