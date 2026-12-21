@@ -31,6 +31,12 @@ export interface RequestPolicy {
   unrestrictedHosts: boolean;
   writeRules: Array<{ method: string; url?: URL; path?: string }>;
   allowAllWrites: boolean;
+  /** The user explicitly authorized active penetration testing, so in-scope
+   *  mutating requests are part of the authorized test (still scope-bound). */
+  authorizedActiveTesting: boolean;
+  /** The task text asks for all ports/services (e.g. 整机/全端口), so a child
+   *  task's URL-derived port must not downgrade the root's host-wide grant. */
+  fullPortScope: boolean;
   taskText: string;
 }
 
@@ -49,7 +55,12 @@ export function extractHttpUrls(value: string): URL[] {
   while ((m = re.exec(value)) !== null) {
     try {
       const u = new URL(stripUrlTail(m[0]));
-      if (u.protocol === "http:" || u.protocol === "https:") out.push(u);
+      if (!["http:", "https:"].includes(u.protocol)) continue;
+      // Shell variables/code placeholders are not real hostnames; treating
+      // "http://$h$p" as an out-of-scope URL would block legitimate templated
+      // probes before the shell even expands them.
+      if (/[${}]/.test(u.hostname)) continue;
+      out.push(u);
     } catch {
       /* not a URL */
     }
@@ -90,6 +101,14 @@ function addScope(policy: RequestPolicy, s: RequestPolicyScope): void {
 
 function addText(policy: RequestPolicy, text: string): void {
   policy.taskText += (policy.taskText ? "\n" : "") + text;
+  if (/(?:全端口|全服务|整机|all\s*ports?|full[\s-]*port|all\s*services?)/i.test(text)) {
+    policy.fullPortScope = true;
+  }
+  if (
+    /(?:授权[^\n。.;；]{0,12}渗透|渗透测试[^\n。.;；]{0,12}授权|authori[sz]ed[^\n]{0,40}(?:penetration|security)\s+(?:test|assessment)|(?:penetration|security)\s+(?:test|assessment)[^\n]{0,20}authori[sz]ed)/i.test(text)
+  ) {
+    policy.authorizedActiveTesting = true;
+  }
   for (const u of extractHttpUrls(text)) {
     addHost(policy, u.hostname);
     const host = u.hostname.toLowerCase();
@@ -131,6 +150,8 @@ export function buildRequestPolicy(task: RequestPolicyTask, scopes: readonly Req
     unrestrictedHosts: false,
     writeRules: [],
     allowAllWrites: false,
+    authorizedActiveTesting: false,
+    fullPortScope: false,
     taskText: "",
   };
   const taskText = [task.name ?? "", task.description ?? "", task.goal ?? ""].filter(Boolean).join("\n");
@@ -181,7 +202,7 @@ export function urlAllowed(policy: RequestPolicy, url: URL): boolean {
   const host = url.hostname.toLowerCase();
   if (!hostAllowed(policy, host)) return false;
   const ports = policy.allowedPorts.get(host);
-  if (ports && !ports.has(effectivePort(url))) return false;
+  if (!policy.fullPortScope && ports && !ports.has(effectivePort(url))) return false;
   return true;
 }
 
@@ -221,7 +242,7 @@ export function writeAllowed(policy: RequestPolicy, method: string, url: URL): b
   const m = method.toUpperCase();
   if (SAFE_METHODS.has(m)) return urlAllowed(policy, url);
   if (!urlAllowed(policy, url)) return false;
-  if (policy.allowAllWrites) return true;
+  if (policy.allowAllWrites || policy.authorizedActiveTesting) return true;
   return policy.writeRules.some((rule) => {
     if (rule.method !== m) return false;
     if (rule.url) {
@@ -274,6 +295,7 @@ export function checkBashRequest(command: string, policy: RequestPolicy): string
   // port or another host. For port-restricted tasks, do not let curl follow a
   // redirect; a plain request (or an explicit manual follow-up) stays bounded.
   if (
+    !policy.fullPortScope &&
     policy.allowedPorts.size > 0 &&
     /(?:^|[\s;&|])curl\b/i.test(command) &&
     /(?:^|\s)(?:-L|--location)(?:\s|$)/i.test(command)
@@ -291,7 +313,7 @@ export function checkBashRequest(command: string, policy: RequestPolicy): string
   }
   // If the user gave a URL with an explicit port, that host is port-restricted.
   // Do not let a bare host/port or a broad scanner hide the restricted port.
-  if (policy.allowedPorts.size > 0) {
+  if (!policy.fullPortScope && policy.allowedPorts.size > 0) {
     for (const [host, ports] of policy.allowedPorts) {
       const re = new RegExp(`(?:^|[\\s/])${escapeRe(host)}:(\\d{1,5})\\b`, "gi");
       let m: RegExpExecArray | null;

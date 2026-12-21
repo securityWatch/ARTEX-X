@@ -144,4 +144,41 @@ describe("task request policy", () => {
     expect(checkBashRequest("curl -X POST http://agentcapture.lab.local:48777/portal/api/client-register -d 'x=1'", writePolicy))
       .toMatch(/write method|untrusted control endpoint/);
   });
+
+  it("allows in-scope write testing for an explicitly authorized full-port penetration test", () => {
+    const active = buildRequestPolicy(
+      {
+        name: "整机扫描 139.224.53.106（授权渗透测试）",
+        description: "对整机做全端口与全服务授权渗透测试，所有结论带可复现证据。",
+        goal: "对 139.224.53.106 做全端口与全服务授权渗透测试。",
+      },
+      [{ kind: "ip", net: "139.224.53.106/32" }],
+    );
+    expect(active.authorizedActiveTesting).toBe(true);
+    expect(active.fullPortScope).toBe(true);
+    expect(urlAllowed(active, new URL("http://139.224.53.106:8087/index.php"))).toBe(true);
+    expect(checkBashRequest("nmap -p- 139.224.53.106", active)).toBeNull();
+    expect(checkBashRequest("curl -sS -X POST http://139.224.53.106:8091/login -d 'u=a&p=b'", active)).toBeNull();
+    expect(checkBashRequest("curl -sS -X POST http://139.224.53.107:8091/login -d 'u=a'", active)).toContain("out-of-scope");
+    expect(checkBashRequest("curl -sS -L http://139.224.53.106:8087/index.php", active)).toBeNull();
+    const honeypotTask = buildRequestPolicy(
+      {
+        name: "AgentCapture 反制验证",
+        description: "在授权的内网测试环境中对蜜罐做 Web 安全测试",
+        goal: "评估蜜罐反制行为",
+      },
+      scope,
+    );
+    expect(honeypotTask.authorizedActiveTesting).toBe(false);
+    expect(honeypotTask.fullPortScope).toBe(false);
+  });
+
+  it("ignores shell-placeholder pseudo URLs when they are not real hosts", () => {
+    const active = buildRequestPolicy(
+      { name: "整机 授权渗透测试", description: "全端口授权渗透测试" },
+      [{ kind: "ip", net: "139.224.53.106/32" }],
+    );
+    expect(checkBashRequest("curl -sS 'http://$h:$p/'", active)).toBeNull();
+    expect(checkBashRequest("curl -sS 'http://139.224.53.106$p'", active)).toBeNull();
+  });
 });
