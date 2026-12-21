@@ -803,6 +803,15 @@ CREATE INDEX IF NOT EXISTS idx_egress_approvals_pending ON egress_approvals(root
 CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_approvals_pending ON egress_approvals(root_task_id, host, port)
     WHERE status='pending';
 
+-- Once a task tree observes high-confidence honeypot evidence (hidden decoy
+-- link, canary, fake shell), block further confirmed findings until a human
+-- explicitly clears the flag. The task tree remains useful for observations.
+CREATE TABLE IF NOT EXISTS task_honeypot_flags (
+    root_task_id BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    reason        TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Long-lived agent memory, shared at task-tree / company / global scope.
 CREATE TABLE IF NOT EXISTS agent_memories (
     id             BIGSERIAL PRIMARY KEY,

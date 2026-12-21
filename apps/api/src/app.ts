@@ -43,6 +43,7 @@ import { mcpRoutes } from "./routes/mcp.js";
 import { mcpServerRoutes } from "./routes/mcpServer.js";
 import { interceptRoutes } from "./routes/intercept.js";
 import { egressApprovalRoutes } from "./routes/egressApprovals.js";
+import { honeypotFlagRoutes } from "./routes/honeypotFlags.js";
 import { intelligenceRoutes } from "./routes/intelligence.js";
 import { systemRoutes } from "./routes/system.js";
 import { syncRoutes } from "./routes/sync.js";
@@ -300,6 +301,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
   // Tool-call intercept rules, asset blocklists, and the ask-approval queue.
   await app.register((i) => interceptRoutes(i, { pool: deps.pool }));
   await app.register((i) => egressApprovalRoutes(i, { pool: deps.pool }));
+  await app.register((i) => honeypotFlagRoutes(i, { pool: deps.pool }));
 
   // Small odds-and-ends: /api/gc, /api/audit, /api/active.
   await app.register((i) => miscRoutes(i, { pool: deps.pool, manager }));

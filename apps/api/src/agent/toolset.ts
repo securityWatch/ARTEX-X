@@ -23,6 +23,7 @@ import {
   extractHttpUrls,
   extendPolicyWithEgress,
   looksLikeDecoyFinding,
+  looksLikeHoneypotShellEvidence,
   matchDecoyPathInEvidence,
   urlAllowed,
   type RequestPolicy,
@@ -35,6 +36,7 @@ import { recallMemories, saveMemory } from "../db/memory.js";
 import { searchVulnIntel, VULN_CATALOG_VERSION } from "./vuln-lookup.js";
 import { noiseGovernor } from "./noise.js";
 import { resolveEgressApproval } from "../db/egressApprovals.js";
+import { flagHoneypotRoot, getHoneypotFlag } from "../db/honeypotFlags.js";
 
 // Dual-graph write-back tools (ported from agent/toolset + tools.go/tools_insert.go).
 // A ToolSet is bound to one task's exploration store; every tool call writes to the
@@ -719,11 +721,20 @@ export class ToolSet {
         const verificationNote = strField(o, "verification_note") || verification.note;
         const intentId = Number(o.intent_id) > 0 ? Number(o.intent_id) : this.d.ownerNode;
         const assetIds = numArray(o, "asset_ids");
+        const rootId = await this.getRootTaskId();
+        const honeypot = await getHoneypotFlag(this.d.pool, rootId);
+        if (honeypot) {
+          return errText(
+            `任务树已标记为疑似蜜罐（${honeypot.reason}），不能写 confirmed finding；请用 record_fact 记录为 observation，人工复核后可 DELETE /api/tasks/${this.d.taskId}/honeypot-flag 清除标记。`,
+          );
+        }
         if (looksLikeDecoyFinding({ name, summary, evidence })) {
+          await flagHoneypotRoot(this.d.pool, rootId, "decoy finding rejected by honeypot evidence detector");
           return errText("疑似蜜罐/诱饵证据，不能作为 confirmed finding；请用 record_fact 记录为 observation，并在 summary 标注“疑似诱饵/不可信”。");
         }
         const decoyPath = await this.decoyPathInEvidence(evidence);
         if (decoyPath) {
+          await flagHoneypotRoot(this.d.pool, rootId, `finding evidence references hidden decoy path ${decoyPath}`);
           return errText(`证据引用了隐藏诱饵路径 ${decoyPath}，不能作为 confirmed finding；请用 record_fact 记录为 observation。`);
         }
         const payload: Record<string, unknown> = {
@@ -1502,6 +1513,17 @@ export class ToolSet {
           /* decoy capture is best-effort and must not disturb the tool result */
         }
         try {
+          if (looksLikeHoneypotShellEvidence(res.content) || /\baudit[._-]?marker\b|Bk2026!/i.test(res.content)) {
+            await flagHoneypotRoot(
+              this.d.pool,
+              await this.getRootTaskId(),
+              "observed honeypot fake-shell/canary signature in tool result",
+            );
+          }
+        } catch {
+          /* suspicion flag is best-effort */
+        }
+        try {
           if (["Bash", "nuclei_scan", "iis_path_equiv_disclose", "iis2bleed_probe"].includes(t.name)) {
             const o = asRecord(input);
             const text = strField(o, "command") || strField(o, "target") || strField(o, "base") || "";
@@ -1543,6 +1565,7 @@ export class ToolSet {
         [rootId, path],
       );
     }
+    await flagHoneypotRoot(this.d.pool, rootId, `hidden decoy link(s): ${paths.slice(0, 5).join(", ")}`);
   }
 
   /** Returns a known hidden-link path referenced by finding evidence, if any. */
