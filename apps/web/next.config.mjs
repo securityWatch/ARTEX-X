@@ -34,7 +34,11 @@ const nextConfig = {
           // 开发：把 /api/* 反代到 Go 后端（默认 :8787，可用 ARTEX_X_API 覆盖）。
           async rewrites() {
             const backend = process.env.ARTEX_X_API ?? "http://localhost:8787";
-            return [{ source: "/api/:path*", destination: `${backend}/api/:path*` }];
+            return [
+              { source: "/api/:path*", destination: `${backend}/api/:path*` },
+              // Streamable HTTP MCP endpoint; it has its own API-token gate.
+              { source: "/mcp", destination: `${backend}/mcp` },
+            ];
           },
         }),
 };
