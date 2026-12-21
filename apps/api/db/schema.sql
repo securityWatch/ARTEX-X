@@ -782,6 +782,36 @@ CREATE TABLE IF NOT EXISTS task_decoy_paths (
 );
 CREATE INDEX IF NOT EXISTS idx_task_decoy_paths_root ON task_decoy_paths(root_task_id);
 
+-- Route-level deception quarantine (adapted from BaaRai/ARTEX #1859). Only the
+-- affected route is blocked; other findings on the same task tree stay usable.
+CREATE TABLE IF NOT EXISTS task_deception_routes (
+    root_task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host             TEXT NOT NULL DEFAULT '',
+    route            TEXT NOT NULL,
+    reason           TEXT NOT NULL DEFAULT '',
+    provenance       TEXT NOT NULL DEFAULT 'unrendered_only',
+    sample_exchange_id TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (root_task_id, host, route)
+);
+CREATE INDEX IF NOT EXISTS idx_task_deception_routes_root ON task_deception_routes(root_task_id);
+
+-- One-shot frontier completeness vetoes: a blind spot is seeded at most once
+-- so an unreachable or intentionally declined lead cannot loop forever.
+CREATE TABLE IF NOT EXISTS task_frontier_spots (
+    root_task_id  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    key           TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    host          TEXT NOT NULL DEFAULT '',
+    route         TEXT NOT NULL DEFAULT '',
+    missing_vector TEXT NOT NULL DEFAULT '',
+    priority      INT NOT NULL DEFAULT 0,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    prompted_at   TIMESTAMPTZ,
+    PRIMARY KEY (root_task_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_task_frontier_spots_root ON task_frontier_spots(root_task_id);
+
 -- Human-in-the-loop temporary egress allow: scope blocks stay hard, but an
 -- operator can approve one host:port for a limited time (deduped while pending).
 CREATE TABLE IF NOT EXISTS egress_approvals (

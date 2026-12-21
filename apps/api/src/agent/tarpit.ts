@@ -26,7 +26,9 @@ interface EndpointState {
 }
 
 const DEFAULTS = {
-  threshold: 3,
+  // The reference uses 80 consecutive stagnant responses (configurable with
+  // ARTEX_BASH_PREEMPT_REPEAT); the same knob is exposed under our prefix.
+  threshold: 80,
   repeatWindowMs: 10 * 60 * 1000,
   blockMs: 5 * 60 * 1000,
 };
@@ -62,7 +64,11 @@ export class TarpitDetector {
   private readonly now: () => number;
 
   constructor(opts: TarpitOptions = {}) {
-    this.threshold = Math.max(2, Math.floor(opts.threshold ?? DEFAULTS.threshold));
+    const envThreshold = Number.parseInt(process.env.ARTEX_X_BASH_PREEMPT_REPEAT ?? "", 10);
+    this.threshold = Math.max(
+      2,
+      Math.floor(opts.threshold ?? (Number.isFinite(envThreshold) && envThreshold > 0 ? envThreshold : DEFAULTS.threshold)),
+    );
     this.repeatWindowMs = opts.repeatWindowMs ?? DEFAULTS.repeatWindowMs;
     this.blockMs = opts.blockMs ?? DEFAULTS.blockMs;
     this.now = opts.now ?? (() => Date.now());
@@ -91,8 +97,8 @@ export class TarpitDetector {
       if (prev.count >= this.threshold) {
         prev.blockedUntil = at + this.blockMs;
         prev.blockReason =
-          `tarpit endpoint ${key} returned the same response ${prev.count} times ` +
-          `(${this.threshold}-repeat threshold); stop probing it and move to another attack surface`;
+          `stagnation preempted (Bash hot-loop): tarpit endpoint ${key} returned the same response ${prev.count} times ` +
+          `(${this.threshold}-repeat threshold); stop the current loop and switch route/method/payload`;
         hit = prev.blockReason;
       }
     }

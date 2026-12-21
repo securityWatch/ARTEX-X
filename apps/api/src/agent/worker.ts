@@ -8,6 +8,7 @@ import { captureRun, type Emit, type RunOutcome } from "./capture.js";
 import { sessionBudget } from "./budget.js";
 import { getTask } from "../db/tasks.js";
 import type { Traffic } from "../subsystems/traffic/store.js";
+import type { EvidenceStore } from "../subsystems/evidence/store.js";
 import { constraintBlock, renderGraphOverview, renderIntentTask, workerSystem, WORKER_WRAPUP_MESSAGE } from "./prompts.js";
 import { isLeanMode, LEAN_WORKER_TOOL_NAMES } from "./lean.js";
 import {
@@ -41,6 +42,8 @@ export interface WorkerDeps {
   proxyEnv?: () => Record<string, string>;
   /** Recorded-traffic store for diff_identity. */
   traffic?: Traffic | null;
+  /** Immutable finding-traffic snapshots for traffic-bound proof. */
+  evidence?: EvidenceStore | null;
   /** Starts a delegated child task (Engine passes Manager.start). */
   startTask?: (id: number) => Promise<boolean>;
 }
@@ -101,6 +104,7 @@ export class Worker {
       notify: opts.notify,
       notifyFinding: opts.notifyFinding,
       traffic: this.d.traffic,
+      evidence: this.d.evidence,
       startTask: this.d.startTask,
     });
     const sys = workerSystem(opts.runDir, this.d.opsec) + (await constraintBlock(opts.pool, opts.store.id));
@@ -109,6 +113,22 @@ export class Worker {
     const task = await getTask(opts.pool, opts.taskId);
     const budget = task ? await sessionBudget(opts.pool, task, opts.intent.id) : null;
     if (budget?.exhausted) {
+      try {
+        await opts.store.addNode(
+          "fact",
+          {
+            summary: `意图 ${opts.intent.id} 因预算耗尽未能开始执行，留给后续继续`,
+            outcome: "incomplete",
+            checkpoint: `意图尚未开始。预算原因：${budget.exhausted}。工作目录已分配：${opts.runDir}；下一步：待预算恢复后继续该意图。`,
+            budget_exhausted: true,
+          },
+          3,
+          "confirmed",
+          "system",
+        );
+      } catch {
+        /* checkpoint is best-effort; must not hide the budget reason */
+      }
       return {
         reason: "max_tokens",
         writes: ts.writes,

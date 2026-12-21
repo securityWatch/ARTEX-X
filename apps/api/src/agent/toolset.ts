@@ -37,6 +37,17 @@ import { searchVulnIntel, VULN_CATALOG_VERSION } from "./vuln-lookup.js";
 import { noiseGovernor } from "./noise.js";
 import { resolveEgressApproval } from "../db/egressApprovals.js";
 import { flagHoneypotRoot, getHoneypotFlag } from "../db/honeypotFlags.js";
+import { analyzeDeception, matchQuarantinedRouteInText } from "./deception.js";
+import { listDeceptionRoutes, upsertDeceptionRoutes } from "../db/deceptionRoutes.js";
+import type { EvidenceStore } from "../subsystems/evidence/store.js";
+import { decodeHttpBody, proofTextsFromExchanges } from "./traffic-proof.js";
+import {
+  normalizeFactOutcome,
+  normalizeFactScope,
+  scopeObservation,
+  verifiedScopeFor,
+} from "./fact-scope.js";
+import { buildEndpointStateDigests } from "./state-digest.js";
 
 // Dual-graph write-back tools (ported from agent/toolset + tools.go/tools_insert.go).
 // A ToolSet is bound to one task's exploration store; every tool call writes to the
@@ -69,6 +80,8 @@ export interface ToolSetDeps {
   resumeTask?: () => void;
   /** Recorded-traffic store for diff_identity. */
   traffic?: Traffic | null;
+  /** Copies matched traffic into immutable finding evidence snapshots. */
+  evidence?: EvidenceStore | null;
   /** Starts a delegated child task (Engine passes Manager.start). */
   startTask?: (id: number) => Promise<boolean>;
 }
@@ -77,7 +90,7 @@ function text(content: string): ToolResult {
   return { content };
 }
 function errText(content: string): ToolResult {
-  return { content, isError: true };
+  return { content, isError: true, platform: true };
 }
 function jsonResult(v: unknown): ToolResult {
   return { content: JSON.stringify(v) };
@@ -101,6 +114,12 @@ function numArray(o: Record<string, unknown>, k: string): number[] {
   const v = o[k];
   if (!Array.isArray(v)) return [];
   return v.map((x) => (typeof x === "number" ? x : Number(x))).filter((n) => Number.isFinite(n) && n > 0);
+}
+
+function stringArray(o: Record<string, unknown>, k: string): string[] {
+  const v = o[k];
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))];
 }
 
 // Deterministic IPv4 asset capture. The reference run consistently records ~19 ip
@@ -271,6 +290,10 @@ export class ToolSet {
       coverage = undefined;
     }
     const intentLite = (n: Node): Record<string, unknown> => ({ id: n.id, summary: n.payload.summary ?? "", state: n.state });
+    const recentFacts = facts.slice(-15);
+    const olderFactDigests = buildEndpointStateDigests(
+      facts.slice(0, Math.max(0, facts.length - 15)).map((n) => ({ id: n.id, payload: n.payload })),
+    );
     return {
       task: { goal: root.goal, description: root.description },
       assets: { total: totalAssets, by_type: byType },
@@ -279,11 +302,15 @@ export class ToolSet {
       running_intents: running.map(intentLite),
       recent_done: done.map(intentLite),
       facts: facts.length,
-      recent_facts: facts.slice(-15).map((n) => ({
+      recent_facts: recentFacts.map((n) => ({
         id: n.id,
         summary: n.payload.summary ?? "",
         confidence: n.payload.confidence ?? "",
+        outcome: n.payload.outcome ?? "observed",
+        observation_scope: n.payload.observation_scope ?? undefined,
+        verified_scope: n.payload.verified_scope ?? undefined,
       })),
+      older_fact_digests: olderFactDigests,
       findings_total: findings.length,
       findings_by_severity: severity,
       covered_vulnclasses: covered,
@@ -647,13 +674,16 @@ export class ToolSet {
     return {
       name: "record_fact",
       description:
-        "把探索结论/事实写回探索图（传 intent_id）。默认写【一条】汇总事实（summary 一句总结 + detail 展开），只记本次新得到的、真实看到的：给 evidence、标 confidence(observed/inferred)。",
+        "把探索结论/事实写回探索图（传 intent_id）。默认写【一条】汇总事实（summary 一句总结 + detail 展开），只记本次新得到的、真实看到的：给 evidence、标 confidence(observed/inferred)。否定结论必须传 outcome=negative 和 scope{host,route,method,principal,mode}；无 scope 的否定结论会被降级为 inconclusive，防止把一次未命中泛化成全站不存在。预算收尾时可用 outcome=incomplete + checkpoint 记录未完成工作。",
       inputSchema: objectSchema({
-        facts: { type: "array", description: "事实数组（极少数彼此独立时才分条），每项 summary/detail/evidence/confidence/asset_ids", items: objectSchema({ summary: str("一句总结"), detail: str("对总结的拓展"), evidence: str("命令+关键输出"), confidence: str("observed 或 inferred"), asset_ids: arrOfInt("关联资产 id") }, ["summary"]) },
+        facts: { type: "array", description: "事实数组（极少数彼此独立时才分条），每项 summary/detail/evidence/confidence/outcome/scope/checkpoint/asset_ids", items: objectSchema({ summary: str("一句总结"), detail: str("对总结的拓展"), evidence: str("命令+关键输出"), confidence: str("observed 或 inferred"), outcome: str("observed / negative / inconclusive / incomplete"), scope: { type: "object", description: "已验证此结论的实际观测条件", properties: { host: str("host"), route: str("route/path"), method: str("HTTP method"), status: intp("HTTP status"), principal: str("anonymous / authenticated / 具体身份"), mode: str("sequential / race / raw_desync") } }, checkpoint: str("incomplete 时的检查点：已完成、文件、运行中命令、下一步"), asset_ids: arrOfInt("关联资产 id") }, ["summary"]) },
         summary: str("[单条] 一句总结"),
         detail: str("[单条] 展开"),
         evidence: str("[单条] 证据"),
         confidence: str("[单条] observed 或 inferred"),
+        outcome: str("[单条] observed / negative / inconclusive / incomplete"),
+        scope: { type: "object", description: "[单条] 已验证此结论的实际观测条件", properties: { host: str("host"), route: str("route/path"), method: str("HTTP method"), status: intp("HTTP status"), principal: str("anonymous / authenticated / 具体身份"), mode: str("sequential / race / raw_desync") } },
+        checkpoint: str("[单条] incomplete 时的检查点"),
         asset_ids: arrOfInt("[单条] 关联资产 id"),
         intent_id: intp("产生该事实的意图 id（worker 必传）"),
       }),
@@ -677,6 +707,18 @@ export class ToolSet {
           if (detail) payload.detail = detail;
           if (evidence) payload.evidence = evidence;
           payload.confidence = confidence;
+          const requested = normalizeFactOutcome(it.outcome, summary);
+          const scope = normalizeFactScope(it.scope ?? it.observation_scope);
+          const observed = scopeObservation(requested, scope);
+          payload.outcome = observed.outcome;
+          if (observed.scope) payload.observation_scope = observed.scope;
+          if (observed.warning) payload.scope_warning = observed.warning;
+          if (observed.outcome === "negative" && observed.scope) {
+            const vs = verifiedScopeFor(observed.scope);
+            if (vs) payload.verified_scope = vs;
+          }
+          const checkpoint = strField(it, "checkpoint");
+          if (checkpoint) payload.checkpoint = checkpoint;
           const id = await this.d.store.addNode("fact", payload, 3, "confirmed", this.d.worker || "worker", assetIds);
           if (intentId > 0) await this.d.store.link(intentId, "yields", id);
           ids.push(id);
@@ -693,7 +735,7 @@ export class ToolSet {
     return {
       name: "report_finding",
       description:
-        "报告一个已确认漏洞（含可复现 PoC，传 intent_id）。只有本次真实触发过、拿到可复现证据才用；隐患用 record_fact。**同一漏洞类别在不同目标实例/端口/接口(URL)/参数/模块/关卡上命中的，各算一条单独提交**（name 精确到「路径/参数/模块/实例」），不要把多个点合并进一条。",
+        "报告一个已确认漏洞（含可复现 PoC，传 intent_id）。只有本次真实触发过、拿到可复现证据才用；隐患用 record_fact。提供 traffic_ids 且 proof_quote 能在已录制响应中逐字匹配（服务端会先解 gzip/deflate/br）时才标记 verified（poe_level 3）；只给 evidence 最多是 quote_matched。**同一漏洞类别在不同目标实例/端口/接口(URL)/参数/模块/关卡上命中的，各算一条单独提交**（name 精确到「路径/参数/模块/实例」），不要把多个点合并进一条。",
       inputSchema: objectSchema(
         {
           name: str("漏洞简短名称"),
@@ -701,7 +743,12 @@ export class ToolSet {
           severity: str("critical/high/medium/low"),
           summary: str("一句话摘要"),
           evidence: str("可复现证据：请求/响应或命令输出"),
-          proof_quote: str("可选：从 evidence 原文中逐字摘录的响应/输出片段；提供且逐字匹配时 finding 才会标记 verified"),
+          proof_quote: str("可选：从 evidence 或已录制响应中逐字摘录的片段。仅匹配 evidence 时是 quote_matched；配合 traffic_ids 且命中已录制响应才是 verified"),
+          traffic_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "可选：已核实、支持当前漏洞的录制流量 ID 列表；提供后 proof_quote 会与实际录制的响应体比对，匹配才标记 verified 并自动绑定证据。",
+          },
           verification_note: str("可选：验证说明"),
           intent_id: intp("产生该发现的意图 id"),
           asset_ids: arrOfInt("受影响的资产 id"),
@@ -717,7 +764,33 @@ export class ToolSet {
         const severity = strField(o, "severity") || "medium";
         const evidence = strField(o, "evidence");
         const proofQuote = strField(o, "proof_quote");
-        const verification = verifyFindingEvidence(evidence, proofQuote);
+        const trafficIds = stringArray(o, "traffic_ids");
+        if (Array.isArray(o.traffic_refs)) {
+          for (const ref of o.traffic_refs as Record<string, unknown>[]) {
+            if (ref && typeof ref === "object" && typeof ref.traffic_id === "string" && ref.traffic_id.trim()) {
+              trafficIds.push(ref.traffic_id.trim());
+            }
+          }
+        }
+        const uniqueTrafficIds = [...new Set(trafficIds)];
+        let recordedTexts: ReturnType<typeof proofTextsFromExchanges> | undefined;
+        if (uniqueTrafficIds.length > 0) {
+          if (!this.d.traffic) return errText("traffic store 不可用，无法做 traffic-bound proof");
+          try {
+            const exchanges = this.d.traffic.readEvidence(uniqueTrafficIds);
+            for (const e of exchanges) {
+              let host = "";
+              try { host = new URL(e.url).hostname; } catch { /* skip */ }
+              if (host && !(await this.hostInScope(host))) {
+                return errText(`流量 ${e.id} 的目标 ${host} 不在当前任务范围内`);
+              }
+            }
+            recordedTexts = proofTextsFromExchanges(exchanges);
+          } catch (e) {
+            return errText(`读取流量失败: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
+        const verification = verifyFindingEvidence(evidence, proofQuote, recordedTexts);
         const verificationNote = strField(o, "verification_note") || verification.note;
         const intentId = Number(o.intent_id) > 0 ? Number(o.intent_id) : this.d.ownerNode;
         const assetIds = numArray(o, "asset_ids");
@@ -728,12 +801,25 @@ export class ToolSet {
             `任务树已标记为疑似蜜罐（${honeypot.reason}），不能写 confirmed finding；请用 record_fact 记录为 observation，人工复核后可 DELETE /api/tasks/${this.d.taskId}/honeypot-flag 清除标记。`,
           );
         }
+        await this.syncDeceptionRoutesForEvidence(evidence);
+        const quarantined = matchQuarantinedRouteInText(
+          await listDeceptionRoutes(this.d.pool, rootId).catch(() => []),
+          `${name}\n${summary}\n${evidence}`,
+        );
+        if (quarantined) {
+          return errText(
+            `证据路由 ${quarantined.route} 已按隐藏路径/响应头基线隔离为疑似诱饵（${quarantined.reason}）；` +
+            "不能作为 confirmed finding，请用 record_fact 记录为 observation。其他未被隔离的路由仍可正常提交。",
+          );
+        }
         if (looksLikeDecoyFinding({ name, summary, evidence })) {
+          await this.quarantineEvidenceRoute(evidence, "finding evidence matched a high-confidence honeypot signature");
           await flagHoneypotRoot(this.d.pool, rootId, "decoy finding rejected by honeypot evidence detector");
           return errText("疑似蜜罐/诱饵证据，不能作为 confirmed finding；请用 record_fact 记录为 observation，并在 summary 标注“疑似诱饵/不可信”。");
         }
         const decoyPath = await this.decoyPathInEvidence(evidence);
         if (decoyPath) {
+          await this.quarantineEvidenceRoute(evidence, `finding evidence referenced hidden decoy path ${decoyPath}`);
           await flagHoneypotRoot(this.d.pool, rootId, `finding evidence references hidden decoy path ${decoyPath}`);
           return errText(`证据引用了隐藏诱饵路径 ${decoyPath}，不能作为 confirmed finding；请用 record_fact 记录为 observation。`);
         }
@@ -747,6 +833,7 @@ export class ToolSet {
           verification_note: verificationNote,
           proof_quote: verification.proofQuote,
           poe_level: verification.poeLevel,
+          ...(uniqueTrafficIds.length > 0 ? { traffic_ids: uniqueTrafficIds, traffic_proof_ids: verification.trafficProofIds ?? [] } : {}),
         };
         const nodeId = await this.d.store.addNode("finding", payload, 8, "confirmed", this.d.worker || "worker", assetIds);
         if (intentId > 0) await this.d.store.link(intentId, "yields", nodeId);
@@ -765,6 +852,24 @@ export class ToolSet {
           proofQuote: verification.proofQuote,
           poeLevel: verification.poeLevel,
         });
+        if (uniqueTrafficIds.length > 0 && this.d.evidence) {
+          try {
+            await this.d.evidence.bind(
+              findingId,
+              uniqueTrafficIds.map((id) => ({
+                traffic_id: id,
+                role: verification.trafficProofIds?.includes(id) ? "proof" : "supporting",
+                note: verification.trafficProofIds?.includes(id)
+                  ? "report_finding traffic-bound proof quote"
+                  : "report_finding referenced recorded traffic",
+              })),
+            );
+          } catch (e) {
+            /* The finding and its node evidence are already valid; keep them and
+             * expose the binding failure so the worker can retry explicitly. */
+            return errText(`finding 已写入，但 traffic proof 绑定失败: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
         this.writes.findings += 1;
         this.d.notifyFinding?.(intentId, name + (summary ? "：" + summary : ""));
         this.d.notify?.();
@@ -774,6 +879,7 @@ export class ToolSet {
           verification_status: verification.status,
           verification_note: verificationNote,
           poe_level: verification.poeLevel,
+          traffic_proof_ids: verification.trafficProofIds ?? [],
         });
       },
     };
@@ -885,6 +991,83 @@ export class ToolSet {
             },
           ),
         );
+      },
+    };
+  }
+
+  private trafficSearch(): CoreTool {
+    return {
+      name: "traffic_search",
+      description:
+        "查询记录代理已经抓取的本任务流量（必须指定 host；可用 path/body 过滤）。仅返回轻量索引 id/method/url/status/resp_len，不含正文。找到候选后必须用 traffic_get 逐条核实，再把确实支持当前漏洞的流量 ID 传给 report_finding 的 traffic_ids。",
+      inputSchema: objectSchema(
+        {
+          host: str("目标 host，如 example.com 或 example.com:8443"),
+          path: str("可选：URL 路径子串"),
+          method: str("可选：HTTP method"),
+          body: str("可选：请求/响应正文全文搜索词（至少 3 字符）"),
+          query: str("可选：URL/元数据搜索词"),
+          page: intp("可选：0 起始页码，默认 0"),
+          size: intp("可选：每页最多 10，默认 5"),
+        },
+        ["host"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        if (!this.d.traffic) return errText("traffic store 不可用");
+        const o = asRecord(input);
+        const host = strField(o, "host");
+        if (!host) return errText("host 必填");
+        const page = Math.max(0, Math.trunc(Number(o.page) || 0));
+        const size = Math.min(10, Math.max(1, Math.trunc(Number(o.size) || 5)));
+        try {
+          const result = this.d.traffic.page(
+            {
+              Host: host,
+              ...(strField(o, "path") ? { Path: strField(o, "path") } : {}),
+              ...(strField(o, "method") ? { Method: strField(o, "method") } : {}),
+              ...(strField(o, "body") ? { Body: strField(o, "body") } : {}),
+              ...(strField(o, "query") ? { Query: strField(o, "query") } : {}),
+            },
+            page,
+            size,
+          );
+          return jsonResult(result);
+        } catch (e) {
+          return errText(`traffic_search 失败: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      },
+    };
+  }
+
+  private trafficGet(): CoreTool {
+    return {
+      name: "traffic_get",
+      description:
+        "按流量 ID 读取一条录制流量的请求/响应头和响应正文（压缩正文自动解码）。结果可能很长，仅截取前 16KB；用于确认该流量是否真正支持 finding，再把 ID 传给 report_finding.traffic_ids。",
+      inputSchema: objectSchema({ traffic_id: str("traffic_search 返回的流量 ID") }, ["traffic_id"]),
+      call: async (input: unknown): Promise<ToolResult> => {
+        if (!this.d.traffic) return errText("traffic store 不可用");
+        const id = strField(asRecord(input), "traffic_id");
+        if (!id) return errText("traffic_id 必填");
+        try {
+          const e = this.d.traffic.readEvidence([id])[0]!;
+          const resp = decodeHttpBody(e.respHead, e.respBody);
+          return jsonResult({
+            id: e.id,
+            ts: e.ts,
+            url: e.url,
+            method: e.method,
+            status: e.status,
+            content_type: e.contentType,
+            req_head: e.reqHead.slice(0, 8000),
+            resp_head: e.respHead.slice(0, 8000),
+            req_body: Buffer.from(e.reqBody).subarray(0, 8000).toString("utf8"),
+            resp_body: resp.slice(0, 16000),
+            resp_body_truncated: resp.length > 16000,
+          });
+        } catch (e) {
+          return errText(`traffic_get 失败: ${e instanceof Error ? e.message : String(e)}`);
+        }
       },
     };
   }
@@ -1583,6 +1766,71 @@ export class ToolSet {
     }
   }
 
+  /** Host authorities mentioned in an evidence blob (URLs or Host: headers). */
+  private evidenceHosts(evidence: string): string[] {
+    const hosts = new Set<string>();
+    for (const u of extractHttpUrls(evidence)) hosts.add(u.hostname);
+    for (const m of evidence.matchAll(/\bHost\s*:\s*([^\s\r\n]+)/gi)) {
+      const raw = (m[1] ?? "").replace(/^["']|["']$/g, "");
+      try { hosts.add(new URL(`http://${raw}`).hostname); } catch { /* skip */ }
+    }
+    return [...hosts].filter(Boolean);
+  }
+
+  /**
+   * Run route-provenance / response-header baseline analysis over recorded
+   * traffic for hosts mentioned in a finding, then persist quarantined routes.
+   * This is best-effort: traffic may be disabled and must never break a tool.
+   */
+  private async syncDeceptionRoutesForEvidence(evidence: string): Promise<void> {
+    if (!this.d.traffic) return;
+    try {
+      const rootId = await this.getRootTaskId();
+      for (const host of this.evidenceHosts(evidence).slice(0, 5)) {
+        const page = this.d.traffic.page({ Host: host }, 0, 120);
+        if (page.rows.length === 0) continue;
+        const exchanges = this.d.traffic.readEvidence(page.rows.map((r) => r.id));
+        const analysed = analyzeDeception(
+          exchanges.map((e) => ({
+            id: e.id,
+            url: e.url,
+            status: e.status,
+            respHead: e.respHead,
+            respBody: e.respBody,
+          })),
+        );
+        if (analysed.quarantined.length > 0) {
+          await upsertDeceptionRoutes(this.d.pool, rootId, analysed.quarantined);
+        }
+      }
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  /** Directly quarantine the route(s) named by evidence after a decoy signal. */
+  private async quarantineEvidenceRoute(evidence: string, reason: string): Promise<void> {
+    try {
+      const rootId = await this.getRootTaskId();
+      const urls = extractHttpUrls(evidence);
+      const routes = [];
+      for (const u of urls.slice(0, 5)) {
+        const route = u.pathname || "/";
+        if (route.length < 2) continue;
+        routes.push({
+          host: u.hostname,
+          route,
+          reason,
+          provenance: "unrendered_only" as const,
+          sampleExchangeId: "",
+        });
+      }
+      if (routes.length > 0) await upsertDeceptionRoutes(this.d.pool, rootId, routes);
+    } catch {
+      /* quarantine is best-effort */
+    }
+  }
+
   /**
    * A policy failure must fail closed for network-capable tools only. Graph/file
    * reads remain usable even if a transient settings/scope query fails.
@@ -1718,6 +1966,8 @@ export class ToolSet {
       this.oastToken(),
       this.oastPoll(),
       this.diffIdentity(),
+      this.trafficSearch(),
+      this.trafficGet(),
       this.saveMemoryTool(),
       this.recallMemoriesTool(),
       this.vulnLookupTool(),

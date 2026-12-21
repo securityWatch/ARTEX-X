@@ -131,18 +131,18 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
     }
     return trafficStore ?? null;
   };
+  // Evidence store copies finding-cited traffic bodies into <dataDir>/evidence
+  // (content-addressed blobs) so findings survive traffic deletion. It reads the
+  // lazily-opened traffic store above only at bind time.
+  const evidenceStore = new EvidenceStore(deps.pool, getTraffic, join(config.dataDir, "evidence"));
   const manager = new Manager({
     pool: deps.pool,
     config,
     broadcaster,
     proxyEnv: () => trafficManager?.workerEnv() ?? {},
     traffic: getTraffic,
+    evidence: evidenceStore,
   });
-
-  // Evidence store copies finding-cited traffic bodies into <dataDir>/evidence
-  // (content-addressed blobs) so findings survive traffic deletion. It reads the
-  // lazily-opened traffic store above only at bind time.
-  const evidenceStore = new EvidenceStore(deps.pool, getTraffic, join(config.dataDir, "evidence"));
   const oastService = getOastService(deps.pool);
   try {
     await oastService.start();

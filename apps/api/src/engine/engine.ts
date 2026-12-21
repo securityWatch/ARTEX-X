@@ -11,8 +11,10 @@ import type { Broadcaster } from "../streaming/broadcaster.js";
 import type { TriggerEvent } from "../agent/prompts.js";
 import { Planner } from "../agent/planner.js";
 import { Worker, workerSessionId, type ExecuteResult } from "../agent/worker.js";
+import type { EvidenceStore } from "../subsystems/evidence/store.js";
 import { decomposeGoals, fallbackGoal } from "../agent/goals.js";
 import { computeCoverage, seedCoverageIntents, seedChainIntents } from "../agent/coverage.js";
+import { computeTaskFrontierSpots, seedExtraFrontierSpots } from "../agent/frontier.js";
 import { resolveLlmCandidates, type ResolvedLlm } from "./taskLlm.js";
 import { processLocalDiscoveries, processPendingDiscoveries } from "../db/discovery.js";
 import { hasActiveChildTasks, hasChildTasks } from "../db/tasks.js";
@@ -42,6 +44,8 @@ export interface EngineDeps {
   startTask?: (id: number) => Promise<boolean>;
   /** Current recorded-traffic store (used by diff_identity tool). */
   traffic?: Traffic | null;
+  /** Immutable finding-traffic snapshots for traffic-bound proof. */
+  evidence?: EvidenceStore | null;
 }
 
 // The reference engine runs ONE planner loop + N persistent worker loops,
@@ -490,7 +494,7 @@ export class Engine {
       return { satisfied: true, seeded: 0 };
     }
     const testable = cov.untested.filter((e) => e.url !== "");
-    if (cov.endpoints_total === 0 || testable.length === 0) return { satisfied: true, seeded: 0 };
+    if (cov.endpoints_total === 0 || testable.length === 0) return this.runExtraFrontierGate();
     let seeded = 0;
     try {
       seeded = await seedCoverageIntents(this.d.pool, this.store, this.d.task.id, COVERAGE_SEED_BATCH);
@@ -503,7 +507,27 @@ export class Engine {
     }
     // Untested endpoints remain but none could be seeded (all already in flight or not
     // addressable) — don't spin waiting on them.
-    return { satisfied: true, seeded: 0 };
+    return this.runExtraFrontierGate();
+  }
+
+  /**
+   * Completeness gate beyond the endpoint ledger: unscoped negative claims,
+   * anonymously-only-tested sensitive routes and unconsumed inconclusive leads.
+   * Each deterministic blind spot is seeded at most once so this cannot spin.
+   */
+  private async runExtraFrontierGate(): Promise<{ satisfied: boolean; seeded: number }> {
+    try {
+      const spots = await computeTaskFrontierSpots(this.d.pool, this.store, this.d.task.id);
+      if (spots.length === 0) return { satisfied: true, seeded: 0 };
+      const seeded = await seedExtraFrontierSpots(this.d.pool, this.store, this.d.task.id, spots);
+      if (seeded > 0) {
+        this.notify();
+        return { satisfied: false, seeded };
+      }
+      return { satisfied: true, seeded: 0 };
+    } catch {
+      return { satisfied: true, seeded: 0 };
+    }
   }
 
   // --- worker loops ---------------------------------------------------------
@@ -571,6 +595,7 @@ export class Engine {
         workDir: this.ensureRunDir(0),
         opsec: this.opsec,
         traffic: this.d.traffic,
+        evidence: this.d.evidence,
         startTask: this.d.startTask,
       });
       try {
@@ -694,6 +719,7 @@ export class Engine {
         opsec: this.opsec,
         proxyEnv: this.d.proxyEnv,
         traffic: this.d.traffic,
+        evidence: this.d.evidence,
         startTask: this.d.startTask,
       });
       try {

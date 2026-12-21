@@ -359,14 +359,18 @@ export const WORKER_DEFAULT_TMPL = `你是一个网络安全平台授权渗透�
 
 export function workerSystem(runDir: string, opsec: boolean): string {
   const body = renderSystem("worker", WORKER_DEFAULT_TMPL, { ProxyAddr: "", DataDir: runDir, Now: nowStr() }, opsec);
-  return body + systematicExploitBlock() + workerBreadthBlock() + workerArtifactSpec(runDir) + REQUEST_BOUNDARY;
+  return (
+    body + systematicExploitBlock() + workerBreadthBlock() + workerArtifactSpec(runDir) +
+    "\n\n【证据绑定与负结论作用域】报告 HTTP 漏洞时，先用 traffic_search/traffic_get 找到真实录制响应，再把 support 该结论的流量 ID 放入 report_finding.traffic_ids 并给出 proof_quote；只有 quote 在录制响应中逐字匹配（服务端先解 gzip/deflate/br）才会标 verified/poe_level 3。只有 evidence 的自述最多是 quote_matched。否定结论必须 record_fact(outcome=\"negative\", scope={host,route,method,principal,mode})，没有 scope 会被存为 inconclusive；不要把一次未命中泛化成全站不存在。" +
+    REQUEST_BOUNDARY
+  );
 }
 
 // Budget wrap-up turn (§ reference settlement): injected as one final user turn
 // when the worker's wall-clock / turn budget is hit, so it flushes what it found
 // (record_fact / report_finding / insert_assets) BEFORE ending, instead of being
 // cut mid-exploration and losing the conclusion.
-export const WORKER_WRAPUP_MESSAGE = `【收尾（预算到限）：本轮到此为止】你本次的运行预算（墙钟/步数）已用尽。不要再发起任何新的探测、命令或注入尝试。现在请【立刻】把你已经真实看到、但尚未写回的结论落地：能确认的漏洞用 report_finding 写回（含 PoC/证据），其余观察/已得数据用 record_fact 写回（传 intent_id），新发现的资产用 insert_assets 登记。写完可给一句总结后结束。不要再开始新的探索方向。`;
+export const WORKER_WRAPUP_MESSAGE = `【收尾（预算到限）：本轮到此为止】你本次的运行预算（墙钟/token/步数）已用尽。不要再发起任何新的探测、命令或注入尝试。现在请【立刻】把你已经真实看到、但尚未写回的结论落地：能确认的漏洞用 report_finding 写回（含 PoC/证据），其余观察/已得数据用 record_fact 写回（传 intent_id），新发现的资产用 insert_assets 登记。若还有未完成的工作，额外用 record_fact(outcome="incomplete", checkpoint="已完成什么；工作目录里留下哪些文件；正在运行什么命令；下一步是什么；不要复制明文密钥") 写一条检查点，供下一次继续。写完可给一句总结后结束。不要再开始新的探索方向。`;
 
 // Planner budget wrap-up turn: land the intents/goals already reasoned about.
 export const PLANNER_WRAPUP_MESSAGE = `【收尾（预算到限）：本轮到此为止】你的本轮规划预算已用尽。不要再调用任何探测/命令工具。现在只把本轮已想清楚、但尚未提交的东西落地：用一次 add_intent 批量提交筛出的新方向；能证明达到的目标用 prove_goal 逐个标记。然后结束。不要开始新的分析。`;

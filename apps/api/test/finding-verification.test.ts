@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { verifyFindingEvidence } from "../src/agent/finding-verification.js";
 
 describe("finding evidence verification", () => {
-  it("marks a finding verified only when the proof quote appears verbatim", () => {
+  it("marks evidence-only quote match as quote_matched, not verified", () => {
     expect(
       verifyFindingEvidence(
         'HTTP/1.1 200 OK\n{"user":"alice","role":"admin"}',
@@ -26,5 +26,18 @@ describe("finding evidence verification", () => {
       status: "unverified",
       poeLevel: 1,
     });
+  });
+
+  it("marks verified only when the quote exists in a recorded traffic response", () => {
+    expect(
+      verifyFindingEvidence('{"role":"user"}', '{"role":"admin"}', [
+        { id: "ex-1", text: 'HTTP/1.1 200 OK\n\n{"role":"admin"}' },
+      ]),
+    ).toMatchObject({ status: "verified", poeLevel: 3, trafficProofIds: ["ex-1"] });
+    expect(
+      verifyFindingEvidence('{"role":"admin"}', '{"role":"admin"}', [
+        { id: "ex-1", text: '{"role":"user"}' },
+      ]),
+    ).toMatchObject({ status: "quote_matched", poeLevel: 2 });
   });
 });

@@ -2,6 +2,7 @@ import type { Pool } from "pg";
 import type { AppConfig } from "../config.js";
 import type { Broadcaster } from "../streaming/broadcaster.js";
 import type { Traffic } from "../subsystems/traffic/store.js";
+import type { EvidenceStore } from "../subsystems/evidence/store.js";
 import { getTask, listResumableTasks, settleInterruptedRunSegment } from "../db/tasks.js";
 import { Engine } from "./engine.js";
 
@@ -18,6 +19,8 @@ export interface ManagerDeps {
   proxyEnv?: () => Record<string, string>;
   /** Current recorded-traffic store (used by diff_identity tool). */
   traffic?: () => Traffic | null;
+  /** Immutable finding-traffic snapshot store for traffic-bound proof. */
+  evidence?: EvidenceStore | null;
 }
 
 export class Manager {
@@ -98,6 +101,7 @@ export class Manager {
       proxyEnv: this.d.proxyEnv,
       startTask: (childId) => this.start(childId),
       traffic: this.d.traffic?.() ?? null,
+      evidence: this.d.evidence ?? null,
     });
     this.engines.set(taskId, engine);
     const run = engine.run().finally(() => {

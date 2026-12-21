@@ -6,6 +6,7 @@ import { captureRun, type Emit, type RunOutcome } from "./capture.js";
 import { sessionBudget } from "./budget.js";
 import { getTask } from "../db/tasks.js";
 import type { Traffic } from "../subsystems/traffic/store.js";
+import type { EvidenceStore } from "../subsystems/evidence/store.js";
 import {
   constraintBlock,
   plannerSystem,
@@ -27,6 +28,8 @@ export interface PlannerDeps {
   opsec: boolean;
   /** Recorded-traffic store for diff_identity. */
   traffic?: Traffic | null;
+  /** Immutable finding-traffic snapshots for traffic-bound proof. */
+  evidence?: EvidenceStore | null;
   /** Starts a delegated child task (Engine passes Manager.start). */
   startTask?: (id: number) => Promise<boolean>;
 }
@@ -64,6 +67,7 @@ export class Planner {
       notify: opts.notify,
       notifyFinding: opts.notifyFinding,
       traffic: this.d.traffic,
+      evidence: this.d.evidence,
       startTask: this.d.startTask,
     });
     const sys = plannerSystem(opts.goal, this.d.workDir, this.d.opsec) + (await constraintBlock(opts.pool, opts.store.id));

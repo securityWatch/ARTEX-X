@@ -21,6 +21,8 @@ export const LEAN_WORKER_TOOL_NAMES = new Set([
   "vuln_playbook",
   "record_fact",
   "report_finding",
+  "traffic_search",
+  "traffic_get",
   "insert_assets",
   "add_task_scope",
   "board_read",
