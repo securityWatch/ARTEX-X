@@ -5,6 +5,7 @@ import type { AppConfig } from "./config.js";
 import type { Db } from "./db/pool.js";
 import { BasicAuthGate } from "./auth/basicAuth.js";
 import { registerBasicAuthHook, registerJwtHook } from "./auth/middleware.js";
+import { extractToken } from "./auth/middleware.js";
 import { Broadcaster } from "./streaming/broadcaster.js";
 import { Manager } from "./engine/manager.js";
 import { ScheduleRunner } from "./engine/scheduleRunner.js";
@@ -12,6 +13,8 @@ import { healthRoutes } from "./routes/health.js";
 import { authRoutes } from "./routes/auth.js";
 import { basicAuthRoutes } from "./routes/basicAuth.js";
 import { logRoutes } from "./routes/logs.js";
+import { auditRoutes } from "./routes/audit.js";
+import { workerSessionRoutes } from "./routes/workerSessions.js";
 import { activityRoutes } from "./routes/activity.js";
 import { settingsRoutes } from "./routes/settings.js";
 import { statsRoutes } from "./routes/stats.js";
@@ -24,6 +27,9 @@ import { templateRoutes } from "./routes/templates.js";
 import { taskMetaRoutes } from "./routes/taskMeta.js";
 import { taskScopeGoalsRoutes } from "./routes/taskScopeGoals.js";
 import { taskAssetsRoutes } from "./routes/taskAssets.js";
+import { taskTargetsRoutes } from "./routes/taskTargets.js";
+import { taskBlackboardRoutes } from "./routes/taskBlackboard.js";
+import { taskDiscoveriesRoutes } from "./routes/taskDiscoveries.js";
 import { taskFilesRoutes } from "./routes/taskFiles.js";
 import { scheduleRoutes } from "./routes/schedules.js";
 import { archiveRoutes } from "./routes/archives.js";
@@ -47,6 +53,7 @@ import { chatRoutes } from "./routes/chat.js";
 import { ChatRunner } from "./subsystems/chat/runner.js";
 import { ensureLlmTables } from "./db/llmRecords.js";
 import { getBool } from "./db/settings.js";
+import { headerText, recordAudit, tokenFingerprint, usernameFromBody } from "./db/audit.js";
 import { seedBuiltinAgents, seedCustomAgents, seedToolCatalog } from "./agentSeed.js";
 import { seedInterceptDefaults } from "./interceptSeed.js";
 import { trafficRoutes } from "./routes/traffic.js";
@@ -176,7 +183,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
     scheduleRunner.stop();
     archiveWorker.stop();
     proxyPoolWorker.stop();
-    manager.shutdown();
+    await manager.shutdown();
     if (trafficManager) await trafficManager.stop();
     if (ownsTraffic && trafficStore) trafficStore.close();
   });
@@ -185,10 +192,37 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
   registerBasicAuthHook(app, gate);
   registerJwtHook(app, deps.jwtKey);
 
+  // Durable audit for the two high-risk write entry points. This runs after the
+  // response is produced, so it captures both successful and rejected attempts
+  // without ever storing a password or a raw bearer token.
+  app.addHook("onResponse", async (req, reply) => {
+    const path = req.url.split("?")[0] ?? req.url;
+    const isLogin = path === "/api/auth/login" || path === "/api/auth/change-password";
+    const isTaskCreate = path === "/api/tasks" && req.method === "POST";
+    if (!isLogin && !isTaskCreate) return;
+    const extra = req as typeof req & { auditTaskId?: number; auditDetail?: Record<string, unknown> };
+    await recordAudit(deps.pool, {
+      kind: path === "/api/auth/login" ? "auth_login" : path === "/api/auth/change-password" ? "auth_change_password" : "task_create",
+      method: req.method,
+      path,
+      statusCode: reply.statusCode,
+      remoteAddr: req.ip,
+      forwardedFor: headerText(req.headers["x-forwarded-for"]),
+      userAgent: headerText(req.headers["user-agent"]),
+      tokenFingerprint: tokenFingerprint(extractToken(req)),
+      username: isLogin ? usernameFromBody(req) || "artex-x" : "artex-x",
+      taskId: extra.auditTaskId ?? null,
+      requestId: String(req.id),
+      detail: extra.auditDetail ?? {},
+    });
+  });
+
   await app.register(healthRoutes);
   await app.register((i) => authRoutes(i, { pool: deps.pool, jwtKey: deps.jwtKey }));
   await app.register((i) => basicAuthRoutes(i, { pool: deps.pool, gate }));
   await app.register((i) => logRoutes(i, { pool: deps.pool }));
+  await app.register((i) => auditRoutes(i, { pool: deps.pool }));
+  await app.register((i) => workerSessionRoutes(i, { pool: deps.pool }));
   await app.register((i) => activityRoutes(i, { pool: deps.pool, broadcaster }));
   await app.register((i) =>
     settingsRoutes(i, { pool: deps.pool, onTrafficToggle: (on) => trafficManager?.setEnabled(on) ?? Promise.resolve() }),
@@ -221,6 +255,9 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
   await app.register((i) => taskMetaRoutes(i, { pool: deps.pool, manager, config }));
   await app.register((i) => taskScopeGoalsRoutes(i, { pool: deps.pool }));
   await app.register((i) => taskAssetsRoutes(i, { pool: deps.pool }));
+  await app.register((i) => taskTargetsRoutes(i, { pool: deps.pool, traffic: getTraffic }));
+  await app.register((i) => taskBlackboardRoutes(i, { pool: deps.pool }));
+  await app.register((i) => taskDiscoveriesRoutes(i, { pool: deps.pool, manager }));
   await app.register((i) => taskFilesRoutes(i, { pool: deps.pool, config }));
   await app.register((i) => scheduleRoutes(i, { pool: deps.pool, manager }));
   await app.register((i) => archiveRoutes(i, { pool: deps.pool }));
@@ -296,6 +333,19 @@ export async function buildApp(config: AppConfig, deps: AppDeps): Promise<Fastif
     if (trafficManager && (await getBool(deps.pool, "traffic_capture", false))) await trafficManager.start();
   } catch (err) {
     app.log.warn({ err }, "流量捕获状态读取失败，录制代理未启动");
+  }
+
+  // Reattach tasks that were running when the previous process exited. The
+  // database is the checkpoint: open/running intents, facts, findings and assets
+  // survive; Engine.run() resets only orphaned 'running' intents and reclaims them.
+  // Tests disable this via NODE_ENV/VITEST; ARTEX_X_AUTO_RESUME=0 is an escape hatch.
+  if (process.env.ARTEX_X_AUTO_RESUME !== "0" && process.env.NODE_ENV !== "test" && !process.env.VITEST) {
+    void manager
+      .resumeInterruptedTasks()
+      .then((n) => {
+        if (n > 0) app.log.info({ resumed: n }, "已恢复上次运行中的任务");
+      })
+      .catch((err) => app.log.warn({ err }, "恢复运行中任务失败"));
   }
 
   return app;

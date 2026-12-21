@@ -2105,5 +2105,114 @@ export const SYSTEM_TOOL_CATALOG: ToolCatalogEntry[] = [
     "agents": [
       "auto"
     ]
+  },
+  {
+    "key": "nuclei_scan",
+    "description": "用受控 nuclei 执行器跑【指定】模板做定向广度扫描（仅受控模板目录，不接受任意 -t 路径）。必须显式给出 templateIds 或 tags，否则拒绝执行以避免全量狂打。默认只跑 high/critical，自动排除 dos/intrusive，关闭 interactsh 反连。命中仍需确证后再 report_finding。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "目标 URL（http/https）" },
+        "templateIds": { "type": "array", "items": { "type": "string" }, "description": "模板 id 列表，如 [\"CVE-2026-105519\"]" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "模板标签，如 [\"cve\",\"iis\"]" },
+        "severity": { "type": "string", "description": "严重度下限，逗号分隔，默认 high,critical" },
+        "timeoutMs": { "type": "integer", "description": "整体超时(默认 180000)" }
+      },
+      "required": ["target"]
+    },
+    "agents": [
+      "worker",
+      "planner",
+      "auto"
+    ]
+  },
+  {
+    "key": "iis_path_equiv_disclose",
+    "description": "检测 IIS 路径等价绕过导致的受保护文件(web.config 等)未授权泄露(CVE-2026-105519 同类)。先直连对照，再试多个畸形路径变体，用 SHA-256(expectedSha256) 或配置内容特征确证；只做泄露检测，不做 RCE。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "base": { "type": "string", "description": "目标根 URL" },
+        "file": { "type": "string", "description": "受保护文件，默认 web.config" },
+        "expectedSha256": { "type": "string", "description": "期望文件 SHA-256(可选强确证)" },
+        "timeoutMs": { "type": "integer", "description": "单请求超时(默认 15000)" }
+      },
+      "required": ["base"]
+    },
+    "agents": [
+      "worker",
+      "auto"
+    ]
+  },
+  {
+    "key": "iis2bleed_probe",
+    "description": "探测 CVE-2026-145705(http.sys HTTP/2 多段 Range 越界读)导致的受保护文件泄露。集成包装：调用运维提供的已评审 helper(ARTEX_X_IIS2BLEED_HELPER)，只做泄露探测、不做 RCE/ViewState 校验；未配置 helper 时返回 skipped。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "base": { "type": "string", "description": "目标根 URL" },
+        "file": { "type": "string", "description": "受保护文件，默认 web.config" },
+        "expectedSha256": { "type": "string", "description": "期望文件 SHA-256(可选)" },
+        "timeoutMs": { "type": "integer", "description": "整体超时(默认 120000)" }
+      },
+      "required": ["base"]
+    },
+    "agents": [
+      "worker",
+      "auto"
+    ]
+  },
+  {
+    "key": "board_read",
+    "description": "读取任务树共享黑板：主任务 global 条目 + 本任务条目；主任务还可读子任务非 local 条目。用于共享约束、凭据线索、路径与结论。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "namespace": { "type": "string", "description": "可选：只看某个命名空间，如 note/credential/route" }
+      }
+    },
+    "agents": [
+      "planner",
+      "worker",
+      "auto"
+    ]
+  },
+  {
+    "key": "board_write",
+    "description": "写共享黑板。子任务默认写自己的 task 条目；只有主任务能写 global。敏感内容用 visibility=local。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "description": "条目 key，唯一" },
+        "value": { "type": "object", "description": "条目 JSON 值" },
+        "scope": { "type": "string", "description": "global 或 task；子任务只能 task" },
+        "visibility": { "type": "string", "description": "tree/root_only/local" },
+        "namespace": { "type": "string", "description": "命名空间，默认 note" }
+      },
+      "required": ["key"]
+    },
+    "agents": [
+      "planner",
+      "worker",
+      "auto"
+    ]
+  },
+  {
+    "key": "report_discovery",
+    "description": "上报新发现的子域名/公网 IP/内网 IP/HTTP 端口服务。公网目标进入主任务派发队列；内网目标只留在当前子任务；IP 主任务下新的 HTTP 端口可由主任务拆端口子任务。只记录事件，不直接建任务。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "域名、IP 或 HTTP 服务 URL" },
+        "target_kind": { "type": "string", "description": "subdomain/root_domain/ip/service" },
+        "evidence": { "type": "string", "description": "发现依据/命令输出摘要" }
+      },
+      "required": ["target", "target_kind"]
+    },
+    "agents": [
+      "planner",
+      "worker",
+      "auto"
+    ]
   }
 ];

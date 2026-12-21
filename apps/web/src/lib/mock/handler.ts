@@ -1320,6 +1320,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     const created: Task = {
       id,
+      parent_task_id: b.parent_task_id ? String(b.parent_task_id) : null,
+      root_task_id: b.parent_task_id ? String(b.parent_task_id) : id,
+      task_kind: b.parent_task_id ? "child" : "root",
       name,
       remark: mockRemark(b.remark),
       category_id: category?.id,

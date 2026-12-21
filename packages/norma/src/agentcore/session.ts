@@ -50,22 +50,32 @@ export interface SessionOptions {
   sessionId?: string;
   toolContext?: Partial<ToolContext>;
   compactor?: Compactor;
+  /** Rehydrate a previously persisted conversation before the next user turn. */
+  initialMessages?: Message[];
+  /** Called after every persisted message (user/assistant/tool). */
+  onMessage?: (message: Message) => void | Promise<void>;
+  /** Called immediately before a tool executes; toolUseId lets the caller persist
+   *  the execution as "running" so a service restart can mark it interrupted. */
+  onToolStart?: (event: { id: string; name: string; input: unknown }) => void | Promise<void>;
+  onToolResult?: (event: { id: string; name: string; output: string; isError: boolean }) => void | Promise<void>;
 }
 
 // A single agent conversation. prompt() runs the model/tool loop and yields
 // streaming events; it terminates with a `result` event carrying the terminal
 // reason. Mirrors norma/agentcore.Session.
 export class Session {
-  private readonly history: Message[] = [];
+  private readonly history: Message[];
 
-  constructor(private readonly opts: SessionOptions) {}
+  constructor(private readonly opts: SessionOptions) {
+    this.history = opts.initialMessages ? [...opts.initialMessages] : [];
+  }
 
   get messages(): readonly Message[] {
     return this.history;
   }
 
   async *prompt(user: string): AsyncGenerator<AgentEvent> {
-    this.push({ role: "user", content: user });
+    await this.push({ role: "user", content: user });
     const specs = toolSpecs(this.opts.tools);
     const maxTurns = this.opts.maxTurns ?? 100;
     const maxDuration = this.opts.maxDuration ?? 0;
@@ -98,7 +108,7 @@ export class Session {
           if (this.opts.wrapupMessage) {
             settling = true;
             settleReason = breach;
-            this.push({ role: "user", content: this.opts.wrapupMessage });
+            await this.push({ role: "user", content: this.opts.wrapupMessage });
           } else {
             yield resultEvent(breach, finalText, usage, turns);
             return;
@@ -181,7 +191,7 @@ export class Session {
         if (reason === "timeout" && !settling && this.opts.wrapupMessage) {
           settling = true;
           settleReason = "timeout";
-          this.push({ role: "user", content: this.opts.wrapupMessage });
+          await this.push({ role: "user", content: this.opts.wrapupMessage });
           continue;
         }
         // Surface the underlying provider error (HTTP status/body, timeout, network)
@@ -205,7 +215,7 @@ export class Session {
       usage = addUsage(usage, completion.usage);
       lastInputTokens = completion.usage.inputTokens;
       yield { kind: "usage", usage: completion.usage };
-      this.push(completion.message);
+      await this.push(completion.message);
 
       const text = textOf(completion.message);
       if (text.length > 0) finalText = text;
@@ -217,7 +227,9 @@ export class Session {
       if (settling) {
         for (const tu of toolUses) {
           yield { kind: "tool_use", id: tu.id, name: tu.name, input: tu.input };
+          await this.toolStart(tu);
           const tr = await this.callTool(tu.name, tu.input);
+          await this.toolResult(tu, tr);
           yield { kind: "tool_result", id: tu.id, name: tu.name, output: tr.content, isError: !!tr.isError };
         }
         yield resultEvent(settleReason ?? "max_turns", finalText, usage, turns);
@@ -232,11 +244,13 @@ export class Session {
       const resultBlocks: ToolResultBlock[] = [];
       for (const tu of toolUses) {
         yield { kind: "tool_use", id: tu.id, name: tu.name, input: tu.input };
+        await this.toolStart(tu);
         const tr = await this.callTool(tu.name, tu.input);
+        await this.toolResult(tu, tr);
         yield { kind: "tool_result", id: tu.id, name: tu.name, output: tr.content, isError: !!tr.isError };
         resultBlocks.push({ type: "tool_result", toolUseId: tu.id, content: tr.content, isError: !!tr.isError });
       }
-      this.push({ role: "tool", content: resultBlocks });
+      await this.push({ role: "tool", content: resultBlocks });
     }
   }
 
@@ -254,9 +268,30 @@ export class Session {
     }
   }
 
-  private push(m: Message): void {
+  private async push(m: Message): Promise<void> {
     this.history.push(m);
     this.opts.transcript?.append(this.sessionId(), m);
+    try {
+      await this.opts.onMessage?.(m);
+    } catch {
+      /* persistence must not break the agent loop */
+    }
+  }
+
+  private async toolStart(tu: { id: string; name: string; input: unknown }): Promise<void> {
+    try {
+      await this.opts.onToolStart?.(tu);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  private async toolResult(tu: { id: string; name: string }, tr: ToolResult): Promise<void> {
+    try {
+      await this.opts.onToolResult?.({ id: tu.id, name: tu.name, output: tr.content, isError: !!tr.isError });
+    } catch {
+      /* best-effort */
+    }
   }
 
   private sessionId(): string {

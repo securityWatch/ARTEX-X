@@ -19,6 +19,7 @@ import type {
   Audit,
   BatchCategoryItem,
   BatchControlItem,
+  BlackboardEntry,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -98,6 +99,7 @@ import type {
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
+  TaskDiscovery,
   TaskFileListing,
   TaskGoal,
   TaskIntelligence,
@@ -105,6 +107,7 @@ import type {
   TaskNode,
   TaskSchedule,
   TaskScopeRow,
+  TaskTargetsResult,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -466,8 +469,40 @@ export const api = {
 
   // ---- tasks ----
   tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+    get<{ tasks: Task[]; active: string }>("/tasks?limit=500").then((r) => ({
+      tasks: arr(r.tasks),
+      active: r.active ?? "",
+    })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  taskTargets: (id: string, includeDescendants = true) =>
+    get<TaskTargetsResult>(
+      `/tasks/${encodeURIComponent(id)}/targets?include_descendants=${includeDescendants ? "1" : "0"}`,
+    ),
+  taskBlackboard: (id: string, includeDescendants = true) =>
+    get<{ entries: BlackboardEntry[] }>(
+      `/tasks/${encodeURIComponent(id)}/blackboard?include_descendants=${includeDescendants ? "1" : "0"}`,
+    ).then((r) => arr(r.entries)),
+  writeTaskBlackboard: (
+    id: string,
+    input: {
+      key: string;
+      value?: unknown;
+      scope?: "global" | "task";
+      visibility?: "tree" | "root_only" | "local";
+      namespace?: string;
+    },
+  ) => post<{ id: string }>(`/tasks/${encodeURIComponent(id)}/blackboard`, input),
+  deleteTaskBlackboard: (id: string, entryId: string) =>
+    del<{ deleted: boolean }>(`/tasks/${encodeURIComponent(id)}/blackboard/${encodeURIComponent(entryId)}`),
+  taskDiscoveries: (id: string, status?: string) =>
+    get<{ discoveries: TaskDiscovery[] }>(
+      `/tasks/${encodeURIComponent(id)}/discoveries${status ? `?status=${encodeURIComponent(status)}` : ""}`,
+    ).then((r) => arr(r.discoveries)),
+  decideTaskDiscovery: (id: string, discoveryId: string, action: "accept" | "reject", reason = "") =>
+    post<{ action: string; owner_task_id: string | null }>(
+      `/tasks/${encodeURIComponent(id)}/discoveries/${encodeURIComponent(discoveryId)}/decide`,
+      { action, reason },
+    ),
   createTask: (input: {
     name?: string;
     remark?: string;
@@ -486,6 +521,7 @@ export const api = {
     shareGlobalAssets?: boolean;
     coverageEnabled?: boolean;
     workerCount?: number;
+    parentTaskId?: number;
     interceptRules?: AssetInterceptRuleInput[];
     schedule?: ScheduleInput;
   }) =>
@@ -507,6 +543,7 @@ export const api = {
       share_global_assets: input.shareGlobalAssets ?? false,
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       worker_count: input.workerCount ?? 0, // 0 = 用全局默认 workers
+      parent_task_id: input.parentTaskId ?? null,
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       schedule: input.schedule ? schedulePayload(input.schedule) : undefined,
     }),
@@ -828,7 +865,10 @@ export const api = {
 
   // ---- exploration (per task) ----
   frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
-  findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
+  findings: (task?: string, includeDescendants = false) =>
+    get<Finding[]>(
+      `/exploration/findings${tq(task)}${task && includeDescendants ? "&include_descendants=1" : ""}`,
+    ).then(arr),
   findingsPage: (q: FindingQuery) => {
     const p = findingFilterParams(q);
     p.set("page", String(q.page));
@@ -1152,11 +1192,13 @@ export const api = {
       respMax?: string;
       sort?: string;
       order?: string;
+      includeDescendants?: boolean;
     } = {},
   ) =>
     get<TrafficResp>(
       `/traffic?page=${page}&size=${size}` +
         (opts.taskId ? `&task_id=${encodeURIComponent(opts.taskId)}` : "") +
+        (opts.taskId && opts.includeDescendants ? "&include_descendants=1" : "") +
         (host ? `&host=${encodeURIComponent(host)}` : "") +
         (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
         (q ? `&q=${encodeURIComponent(q)}` : "") +

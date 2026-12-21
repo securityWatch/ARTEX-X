@@ -68,7 +68,7 @@ export class Planner {
       maxDuration: 600 * 1000,
       wrapupMessage: PLANNER_WRAPUP_MESSAGE,
       signal: opts.signal,
-      toolContext: { workingDir: this.d.workDir },
+      toolContext: { taskId: opts.taskId, workingDir: this.d.workDir },
     });
     const outcome = await captureRun(session, input, opts.emit, { nodeId: null, worker: "planner" });
     return { met: ts.goalMet, reason: ts.reason || outcome.text, outcome, writes: { intents: ts.writes.intents } };

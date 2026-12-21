@@ -72,6 +72,11 @@ function Row({
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate font-medium">{findingLabel(f, ui)}</span>
+              {f.task_id && f.task_id !== contextTaskId ? (
+                <Badge variant="secondary" className="shrink-0">
+                  #{f.task_id}
+                </Badge>
+              ) : null}
               {f.inherited && f.source_task_id && (
                 <Badge variant="outline" className="shrink-0">
                   {ui("screen.3afe69a08aa62f")}
@@ -144,7 +149,13 @@ function Row({
   );
 }
 
-export function FindingsTab({ taskId }: { taskId: string }) {
+export function FindingsTab({
+  taskId,
+  includeDescendants = false,
+}: {
+  taskId: string;
+  includeDescendants?: boolean;
+}) {
   const { ui, liveUI } = useUITranslation();
 
   const { t } = useTranslation();
@@ -152,6 +163,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [search, setSearch] = React.useState("");
   const [query, setQuery] = React.useState("");
+  const [groupBy, setGroupBy] = React.useState<"default" | "target">("default");
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -163,7 +175,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     let active = true;
     const load = () => {
       api
-        .findings(taskId)
+        .findings(taskId, includeDescendants)
         .then((fs) => {
           if (active) setFindings(fs);
         })
@@ -177,7 +189,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
       active = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [taskId, includeDescendants]);
 
   const onStatus = React.useCallback(
     async (f: Finding, next: FindingStatus) => {
@@ -196,8 +208,31 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   );
 
   // Discover inherited sources before filtering; finding-cases owns folder matching.
-  const taskFindings = findings.filter((f) => f.task_id === taskId || f.inherited);
+  const taskFindings = findings.filter(
+    (f) => includeDescendants || f.task_id === taskId || f.inherited,
+  );
   const items = filterAndSortFindings(taskFindings, severity, sortPreference, query);
+  const targetGroups = React.useMemo(() => {
+    const groups = new Map<string, { label: string; items: Finding[]; taskIds: Set<string> }>();
+    for (const finding of items) {
+      const primary =
+        finding.assets?.find((asset) => ["root_domain", "subdomain", "ip"].includes(asset.type)) ??
+        finding.assets?.[0];
+      let label = primary?.label || ui("taskUI.unattributed");
+      if (primary && (primary.type === "service" || primary.type === "endpoint")) {
+        try {
+          label = new URL(primary.label).hostname;
+        } catch {
+          // Keep the raw service/endpoint label when it is not a full URL.
+        }
+      }
+      const group = groups.get(label) ?? { label, items: [], taskIds: new Set<string>() };
+      group.items.push(finding);
+      if (finding.task_id) group.taskIds.add(finding.task_id);
+      groups.set(label, group);
+    }
+    return [...groups.values()].sort((left, right) => right.items.length - left.items.length);
+  }, [items, ui]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -236,6 +271,15 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           <SelectContent>
             <SelectItem value="time">{ui("screen.0831df6026325b")}</SelectItem>
             <SelectItem value="severity">{ui("screen.f46e0aad8a7593")}</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select value={groupBy} onValueChange={(value) => setGroupBy(value as "default" | "target")}>
+          <SelectTrigger size="sm" className="w-32" aria-label={ui("taskUI.groupBy")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="default">{ui("taskUI.groupDefault")}</SelectItem>
+            <SelectItem value="target">{ui("taskUI.groupByTarget")}</SelectItem>
           </SelectContent>
         </Select>
         <Button
@@ -285,16 +329,42 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           </Button>
         </form>
       </div>
-      <FindingCaseList
-        query={{
-          task: taskId,
-          severity: severity === "all" ? undefined : severity,
-          query: query || undefined,
-          sort: sortPreference.field,
-          timeDirection: sortPreference.direction,
-        }}
-        contextTask={taskId}
-      />
+      {groupBy === "target" ? (
+        <div className="flex flex-col gap-3">
+          {targetGroups.map((group) => (
+            <Card key={group.label} className="overflow-hidden py-0">
+              <div className="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-4 py-2 text-sm">
+                <span className="font-medium">{group.label}</span>
+                <Badge variant="outline">{ui("taskUI.findingCount", { count: group.items.length })}</Badge>
+                {[...group.taskIds].map((id) => (
+                  <Badge key={id} variant="secondary">
+                    #{id}
+                  </Badge>
+                ))}
+              </div>
+              <CardContent className="px-0">
+                {group.items.map((finding) => (
+                  <Row key={finding.id} f={finding} contextTaskId={taskId} onStatus={onStatus} />
+                ))}
+              </CardContent>
+            </Card>
+          ))}
+          {targetGroups.length === 0 ? (
+            <p className="text-muted-foreground px-4 py-8 text-center text-sm">{ui("screen.acb274237b1913")}</p>
+          ) : null}
+        </div>
+      ) : (
+        <FindingCaseList
+          query={{
+            task: taskId,
+            severity: severity === "all" ? undefined : severity,
+            query: query || undefined,
+            sort: sortPreference.field,
+            timeDirection: sortPreference.direction,
+          }}
+          contextTask={taskId}
+        />
+      )}
       {[
         ...new Set(
           taskFindings

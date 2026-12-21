@@ -13,6 +13,12 @@ FROM docker.1ms.run/ruoji6/artex:latest
 
 RUN npm install -g pnpm@9
 
+# Workers execute shell tools as an unprivileged uid. The API keeps root for
+# bind-mounted data/keys, but worker subprocesses must not inherit its secrets or
+# be able to read /app/keys and other tasks' directories.
+RUN (getent group 10001 >/dev/null || groupadd --gid 10001 worker) \
+ && (getent passwd 10001 >/dev/null || useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp --shell /bin/bash worker)
+
 WORKDIR /app
 
 # Manifests first for layer caching.
@@ -38,11 +44,18 @@ RUN cd /app/apps/web \
 COPY deploy/start.sh /app/start.sh
 RUN chmod +x /app/start.sh
 
+# Controlled CUSTOM nuclei templates, baked into the image so `nuclei_scan`
+# discovers them on any redeploy without relying on the writable /app/data
+# mount. Path matches resolveCustomDirs() in apps/api/src/agent/checks/nuclei.ts.
+COPY deploy/nuclei-templates /opt/artex-x/nuclei-templates-custom
+
 ENV NODE_ENV=production \
     ARTEX_X_HTTP_ADDR=127.0.0.1:8787 \
     ARTEX_X_BASE_DIR=/app \
     ARTEX_X_DATA_DIR=/app/data \
     ARTEX_X_SKILL_DIR=/app/skills \
+    ARTEX_X_WORKER_UID=10001 \
+    ARTEX_X_WORKER_GID=10001 \
     PORT=3000 \
     NEXT_TELEMETRY_DISABLED=1
 

@@ -140,7 +140,13 @@ const SORT_STORAGE_KEY = "traffic-sort";
 // which the backend reads as either an exact code or an "Nxx" class band.
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
-export function TrafficHistory({ taskId }: { taskId?: string }) {
+export function TrafficHistory({
+  taskId,
+  includeDescendants = false,
+}: {
+  taskId?: string;
+  includeDescendants?: boolean;
+}) {
   const { ui, liveUI } = useUITranslation();
 
   const taskScoped = Boolean(taskId);
@@ -177,6 +183,12 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
   const [detailLoading, setDetailLoading] = React.useState(false);
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
+  const [targetNodes, setTargetNodes] = React.useState<
+    Array<{ key: string; label: string; traffic: number; task_ids: string[] }>
+  >([]);
+  const [hostTargets, setHostTargets] = React.useState<
+    Record<string, { key: string; label: string; task_ids: string[] }>
+  >({});
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [hostCountSortDirection, setHostCountSortDirection] = React.useState<HostCountSortDirection>("desc");
@@ -184,6 +196,35 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
   const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+
+  React.useEffect(() => {
+    if (!taskId) {
+      setTargetNodes([]);
+      setHostTargets({});
+      return;
+    }
+    let active = true;
+    api
+      .taskTargets(taskId, includeDescendants)
+      .then((result) => {
+        if (!active) return;
+        setTargetNodes(
+          result.targets
+            .filter((node) => node.traffic > 0)
+            .sort((left, right) => right.traffic - left.traffic)
+            .slice(0, 8)
+            .map((node) => ({ key: node.key, label: node.label, traffic: node.traffic, task_ids: node.task_ids })),
+        );
+        setHostTargets(result.host_targets ?? {});
+      })
+      .catch(() => {
+        if (active) setTargetNodes([]);
+        if (active) setHostTargets({});
+      });
+    return () => {
+      active = false;
+    };
+  }, [taskId, includeDescendants]);
 
   // Debounce both filters so we don't refetch on every keystroke.
   React.useEffect(() => {
@@ -239,6 +280,7 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
       api
         .traffic(page, size, hostQ, method, queryQ, {
           taskId,
+          includeDescendants,
           body: bodyQ,
           path: pathQ,
           status: statusFilter,
@@ -289,6 +331,7 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
     sort,
     reloadTick,
     taskId,
+    includeDescendants,
     taskScoped,
   ]);
 
@@ -732,6 +775,33 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
           </Button>
         ) : null}
       </div>
+      {taskScoped && targetNodes.length > 0 ? (
+        <div className="rounded-md border bg-muted/20 px-3 py-2">
+          <div className="mb-2 text-xs font-medium text-muted-foreground">{ui("taskUI.trafficTargets")}</div>
+          <div className="flex flex-wrap gap-2">
+            {targetNodes.map((node) => (
+              <button
+                key={node.key}
+                type="button"
+                onClick={() => {
+                  setHost(node.label);
+                  setPage(0);
+                }}
+                className="inline-flex max-w-full items-center gap-2 rounded-md border bg-background px-2 py-1 text-xs hover:bg-accent"
+                title={ui("taskUI.trafficTargetHint")}
+              >
+                <span className="max-w-56 truncate font-medium">{node.label}</span>
+                <Badge variant="outline">{node.traffic}</Badge>
+                {node.task_ids.slice(0, 2).map((id) => (
+                  <Badge key={id} variant="secondary">
+                    #{id}
+                  </Badge>
+                ))}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
       {/* History table */}
       <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
@@ -765,6 +835,7 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
                     className="w-36"
                   />
                   <TableHead className="w-44">host</TableHead>
+                  {taskScoped ? <TableHead className="w-44">{ui("taskUI.attribution")}</TableHead> : null}
                   <TableHead className="w-20">{ui("screen.22b9f0b6621280")}</TableHead>
                   <TableHead>URL</TableHead>
                   <SortableHead
@@ -788,12 +859,14 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {exchanges.map((e) => (
-                  <TableRow
-                    key={e.id}
-                    className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
-                    onClick={() => setSelected(e)}
-                  >
+                {exchanges.map((e) => {
+                  const attribution = hostTargets[e.host] ?? hostTargets[e.host.replace(/:\d+$/, "")];
+                  return (
+                    <TableRow
+                      key={e.id}
+                      className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
+                      onClick={() => setSelected(e)}
+                    >
                     <TableCell>
                       <Checkbox
                         aria-label={ui("screen.be085904b7f30c", { v0: e.id })}
@@ -814,6 +887,24 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(e.ts, ui)}</TableCell>
                     <TableCell className="font-mono text-xs">{e.host}</TableCell>
+                    {taskScoped ? (
+                      <TableCell>
+                        {attribution ? (
+                          <div className="flex max-w-44 flex-wrap items-center gap-1">
+                            <span className="max-w-28 truncate text-xs" title={attribution.label}>
+                              {attribution.label}
+                            </span>
+                            {attribution.task_ids.slice(0, 2).map((id) => (
+                              <Badge key={id} variant="secondary" className="text-[10px]">
+                                #{id}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground text-xs">{ui("taskUI.unattributed")}</span>
+                        )}
+                      </TableCell>
+                    ) : null}
                     <TableCell>
                       <MethodBadge method={e.method} />
                     </TableCell>
@@ -827,11 +918,15 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
                     <TableCell className="text-right text-xs tabular-nums">{fmtBytes(e.resp_len)}</TableCell>
-                  </TableRow>
-                ))}
+                    </TableRow>
+                  );
+                })}
                 {exchanges.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={9} className="py-12 text-center text-sm text-muted-foreground">
+                    <TableCell
+                      colSpan={taskScoped ? 10 : 9}
+                      className="py-12 text-center text-sm text-muted-foreground"
+                    >
                       {traffic === null ? ui("screen.4927a53bcc886a") : ui("screen.2e8f51bea742fa")}
                     </TableCell>
                   </TableRow>

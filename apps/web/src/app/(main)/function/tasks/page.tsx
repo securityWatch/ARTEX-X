@@ -25,10 +25,13 @@ import {
   ChevronRightIcon,
   EyeIcon,
   FolderInputIcon,
+  GitBranchIcon,
   GlobeIcon,
   GlobeOffIcon,
   GripVerticalIcon,
   Loader2Icon,
+  LockIcon,
+  NetworkIcon,
   PaperclipIcon,
   PauseIcon,
   PencilIcon,
@@ -352,6 +355,95 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
   return -compareTaskIDs(left.id, right.id);
 }
 
+type TaskKind = NonNullable<Task["task_kind"]>;
+
+function taskKind(task: Task): TaskKind {
+  if (task.task_kind === "child" || task.task_kind === "pivot") return task.task_kind;
+  return "root";
+}
+
+interface TaskTreeMaps {
+  byId: Map<string, Task>;
+  children: Map<string, Task[]>;
+  roots: Task[];
+}
+
+function buildTaskTreeMaps(tasks: Task[]): TaskTreeMaps {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const children = new Map<string, Task[]>();
+  const roots: Task[] = [];
+  for (const task of tasks) {
+    const parentId = task.parent_task_id ?? null;
+    if (parentId && byId.has(parentId)) {
+      const bucket = children.get(parentId) ?? [];
+      bucket.push(task);
+      children.set(parentId, bucket);
+    } else {
+      roots.push(task);
+    }
+  }
+  return { byId, children, roots };
+}
+
+function collectTaskDescendants(id: string, children: Map<string, Task[]>): string[] {
+  const out: string[] = [];
+  const stack = [...(children.get(id) ?? []).map((t) => t.id)];
+  while (stack.length > 0) {
+    const next = stack.pop();
+    if (!next) continue;
+    out.push(next);
+    for (const child of children.get(next) ?? []) stack.push(child.id);
+  }
+  return out;
+}
+
+interface TaskAggregate {
+  findings: { critical: number; high: number; medium: number; low: number };
+  goalsTotal: number;
+  goalsMet: number;
+  inFlight: number;
+  childCount: number;
+  childRunning: number;
+  childDone: number;
+}
+
+function aggregateTask(task: Task, descendants: string[], byId: Map<string, Task>): TaskAggregate {
+  const findings = { ...(task.findings ?? { critical: 0, high: 0, medium: 0, low: 0 }) };
+  let goalsTotal = task.goals_total ?? 0;
+  let goalsMet = task.goals_met ?? 0;
+  let inFlight = task.in_flight ?? 0;
+  let childRunning = 0;
+  let childDone = 0;
+  for (const id of descendants) {
+    const child = byId.get(id);
+    if (!child) continue;
+    // The root aggregate intentionally excludes pivot findings: a pivot is
+    // reachable only through its reporting child.
+    if (task.parent_task_id === null && child.task_kind === "pivot") continue;
+    if (child.status === "running" || child.status === "paused" || child.status === "queued") childRunning += 1;
+    if (child.status === "done") childDone += 1;
+    const f = child.findings;
+    if (f) {
+      findings.critical += f.critical;
+      findings.high += f.high;
+      findings.medium += f.medium;
+      findings.low += f.low;
+    }
+    goalsTotal += child.goals_total ?? 0;
+    goalsMet += child.goals_met ?? 0;
+    inFlight += child.in_flight ?? 0;
+  }
+  return {
+    findings,
+    goalsTotal,
+    goalsMet,
+    inFlight,
+    childCount: descendants.length,
+    childRunning,
+    childDone,
+  };
+}
+
 export default function TasksPage() {
   const { t: translate, liveT } = useLiveTranslation();
   const [activeTab, setActiveTab] = React.useState("current");
@@ -361,6 +453,9 @@ export default function TasksPage() {
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
+  const [hierarchyFilter, setHierarchyFilter] = React.useState<"all" | TaskKind>("all");
+  const [expandedIds, setExpandedIds] = React.useState<Set<string>>(() => new Set());
+  const expandedInitialized = React.useRef(false);
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     TASK_SORT_PREFERENCE_KEY,
@@ -429,6 +524,7 @@ export default function TasksPage() {
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
+      if (hierarchyFilter !== "all" && taskKind(t) !== hierarchyFilter) return false;
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
@@ -446,12 +542,64 @@ export default function TasksPage() {
         t.id.toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  }, [tasks, query, statusFilter, categoryFilter, hierarchyFilter]);
 
   const sortNowSec = sortField === "duration" ? nowSec : 0;
-  const ordered = React.useMemo(() => {
-    return [...filtered].sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec));
-  }, [filtered, sortDirection, sortField, sortNowSec]);
+  const treeMaps = React.useMemo(() => buildTaskTreeMaps(tasks), [tasks]);
+  const orderedChildren = React.useMemo(() => {
+    const out = new Map<string, Task[]>();
+    for (const [parentId, children] of treeMaps.children) {
+      out.set(
+        parentId,
+        [...children].sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec)),
+      );
+    }
+    return out;
+  }, [treeMaps.children, sortDirection, sortField, sortNowSec]);
+  const filtersActive =
+    query.trim() !== "" || statusFilter !== "all" || categoryFilter !== "all" || hierarchyFilter !== "all";
+  const forcedExpanded = React.useMemo(() => {
+    if (!filtersActive) return new Set<string>();
+    const out = new Set<string>();
+    for (const task of filtered) {
+      let parentId = task.parent_task_id ?? null;
+      while (parentId && treeMaps.byId.has(parentId) && !out.has(parentId)) {
+        out.add(parentId);
+        parentId = treeMaps.byId.get(parentId)?.parent_task_id ?? null;
+      }
+    }
+    return out;
+  }, [filtered, filtersActive, treeMaps.byId]);
+  const visibleTaskIds = React.useMemo(() => {
+    const out = new Set<string>();
+    for (const task of filtered) {
+      out.add(task.id);
+      let parentId = task.parent_task_id ?? null;
+      while (parentId && treeMaps.byId.has(parentId)) {
+        out.add(parentId);
+        parentId = treeMaps.byId.get(parentId)?.parent_task_id ?? null;
+      }
+      // A matched root keeps its whole subtree visible, so status filters still
+      // show the hierarchy the operator expects.
+      if (!task.parent_task_id) {
+        for (const id of collectTaskDescendants(task.id, treeMaps.children)) out.add(id);
+      }
+    }
+    return out;
+  }, [filtered, treeMaps]);
+  const rootTasks = React.useMemo(() => {
+    return treeMaps.roots
+      .filter((t) => visibleTaskIds.has(t.id))
+      .sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec));
+  }, [treeMaps.roots, visibleTaskIds, sortField, sortDirection, sortNowSec]);
+
+  // Expand all roots once on first load so the hierarchy is visible without a
+  // click; afterwards the operator's collapse choices win across polls.
+  React.useEffect(() => {
+    if (expandedInitialized.current || tasks.length === 0) return;
+    expandedInitialized.current = true;
+    setExpandedIds(new Set(treeMaps.roots.map((t) => t.id)));
+  }, [tasks.length, treeMaps.roots]);
 
   const sortTasksBy = React.useCallback(
     (field: TaskSortField) => {
@@ -470,12 +618,40 @@ export default function TasksPage() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: both filters intentionally reset pagination.
   React.useEffect(() => {
     setPage(1);
-  }, [query, statusFilter, categoryFilter, sortField, sortDirection]);
+  }, [query, statusFilter, categoryFilter, hierarchyFilter, sortField, sortDirection]);
 
-  const paginated = React.useMemo(
-    () => ordered.slice((page - 1) * pageSize, page * pageSize),
-    [ordered, page, pageSize],
+  const pageRoots = React.useMemo(
+    () => rootTasks.slice((page - 1) * pageSize, page * pageSize),
+    [rootTasks, page, pageSize],
   );
+  const pageRows = React.useMemo(() => {
+    const rows: Array<{ task: Task; depth: number; descendants: string[]; aggregate: TaskAggregate | null }> = [];
+    const walk = (task: Task, depth: number): void => {
+      const descendants = collectTaskDescendants(task.id, treeMaps.children);
+      rows.push({
+        task,
+        depth,
+        descendants,
+        aggregate: depth === 0 ? aggregateTask(task, descendants, treeMaps.byId) : null,
+      });
+      const isOpen = expandedIds.has(task.id) || forcedExpanded.has(task.id);
+      if (!isOpen) return;
+      for (const child of orderedChildren.get(task.id) ?? []) {
+        if (visibleTaskIds.has(child.id)) walk(child, depth + 1);
+      }
+    };
+    for (const root of pageRoots) walk(root, 0);
+    return rows;
+  }, [expandedIds, forcedExpanded, orderedChildren, pageRoots, treeMaps, visibleTaskIds]);
+
+  const toggleExpanded = React.useCallback((id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   // 多选删除:选择跨翻页/筛选保留,只在任务真的消失(被删或后端不再返回)时收敛。
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
@@ -489,16 +665,21 @@ export default function TasksPage() {
     });
   }, [tasks]);
 
-  const toggleSelected = React.useCallback((id: string, checked: boolean) => {
+  const toggleSelected = React.useCallback((id: string, checked: boolean, cascade: string[] = []) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (checked) next.add(id);
-      else next.delete(id);
+      if (checked) {
+        next.add(id);
+        for (const childId of cascade) next.add(childId);
+      } else {
+        next.delete(id);
+        for (const childId of cascade) next.delete(childId);
+      }
       return next;
     });
   }, []);
 
-  const pageIds = React.useMemo(() => paginated.map((t) => t.id), [paginated]);
+  const pageIds = React.useMemo(() => pageRows.map((row) => row.task.id), [pageRows]);
   const pageSelectedCount = React.useMemo(
     () => pageIds.filter((id) => selectedIds.has(id)).length,
     [pageIds, selectedIds],
@@ -514,14 +695,19 @@ export default function TasksPage() {
     (checked: boolean) => {
       setSelectedIds((prev) => {
         const next = new Set(prev);
-        for (const id of pageIds) {
-          if (checked) next.add(id);
-          else next.delete(id);
+        for (const row of pageRows) {
+          if (checked) {
+            next.add(row.task.id);
+            for (const id of row.descendants) next.add(id);
+          } else {
+            next.delete(row.task.id);
+            for (const id of row.descendants) next.delete(id);
+          }
         }
         return next;
       });
     },
-    [pageIds],
+    [pageRows],
   );
 
   // lastRef holds the previous poll's serialized payload: the list is re-fetched every
@@ -1012,8 +1198,21 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+              <Select value={hierarchyFilter} onValueChange={(v) => setHierarchyFilter(v as "all" | TaskKind)}>
+                <SelectTrigger className="w-32">
+                  <SelectValue placeholder={translate("taskUI.hierarchy")} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="all">{translate("taskUI.allLevels")}</SelectItem>
+                    <SelectItem value="root">{translate("taskUI.rootTask")}</SelectItem>
+                    <SelectItem value="child">{translate("taskUI.childTask")}</SelectItem>
+                    <SelectItem value="pivot">{translate("taskUI.pivotTask")}</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
               <span className="text-muted-foreground text-xs tabular-nums">
-                {translate("taskUI.filteredCount", { visible: filtered.length, total: tasks.length })}
+                {translate("taskUI.filteredCount", { visible: visibleTaskIds.size, total: tasks.length })}
               </span>
               {selectedIds.size > 0 && (
                 <>
@@ -1097,7 +1296,7 @@ export default function TasksPage() {
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 {translate("taskUI.empty")}
               </div>
-            ) : filtered.length === 0 ? (
+            ) : rootTasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 {translate("taskUI.noMatches")}
               </div>
@@ -1172,10 +1371,16 @@ export default function TasksPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {paginated.map((task) => (
+                  {pageRows.map(({ task, depth, descendants, aggregate }) => (
                     <TaskRow
                       key={task.id}
                       task={task}
+                      depth={depth}
+                      descendantIds={descendants}
+                      aggregate={aggregate}
+                      hasChildren={(treeMaps.children.get(task.id) ?? []).some((child) => visibleTaskIds.has(child.id))}
+                      expanded={expandedIds.has(task.id) || forcedExpanded.has(task.id)}
+                      onToggle={toggleExpanded}
                       // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
                       // 带来的整表重渲染,只让在跑的那几行走时长。
                       nowSec={task.status === "running" ? nowSec : 0}
@@ -1197,7 +1402,7 @@ export default function TasksPage() {
             <TablePagination
               page={page}
               pageSize={pageSize}
-              total={filtered.length}
+              total={rootTasks.length}
               onPageChange={setPage}
               onPageSizeChange={(nextPageSize) => {
                 setPageSize(nextPageSize);
@@ -1422,6 +1627,12 @@ function ConcurrencySettingsDialog() {
 // wholesale on every parent render.
 const TaskRow = React.memo(function TaskRow({
   task,
+  depth,
+  descendantIds,
+  aggregate,
+  hasChildren,
+  expanded,
+  onToggle,
   nowSec,
   onDelete,
   onControl,
@@ -1435,6 +1646,12 @@ const TaskRow = React.memo(function TaskRow({
   visibleColumns,
 }: {
   task: Task;
+  depth: number;
+  descendantIds: string[];
+  aggregate: TaskAggregate | null;
+  hasChildren: boolean;
+  expanded: boolean;
+  onToggle: (id: string) => void;
   nowSec: number;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
@@ -1444,16 +1661,27 @@ const TaskRow = React.memo(function TaskRow({
   onToggleGlobalAssets: (task: Task) => Promise<void>;
   onArchive: (task: Task) => Promise<void>;
   selected: boolean;
-  onSelectedChange: (id: string, checked: boolean) => void;
+  onSelectedChange: (id: string, checked: boolean, cascade?: string[]) => void;
   visibleColumns: Record<TaskColumnKey, boolean>;
 }) {
   const { t: translate, i18n } = useLiveTranslation();
+  const kind = taskKind(task);
+  const effectiveFindings = aggregate?.findings ?? task.findings;
+  const effectiveGoalsTotal = aggregate?.goalsTotal ?? task.goals_total;
+  const effectiveGoalsMet = aggregate?.goalsMet ?? task.goals_met;
+  const effectiveInFlight = aggregate?.inFlight ?? task.in_flight;
+  const kindLabel =
+    kind === "root"
+      ? translate("taskUI.rootTask")
+      : kind === "pivot"
+        ? translate("taskUI.pivotTask")
+        : translate("taskUI.childTask");
   return (
     <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
       <TableCell>
         <Checkbox
           checked={selected}
-          onCheckedChange={(checked) => onSelectedChange(task.id, checked === true)}
+          onCheckedChange={(checked) => onSelectedChange(task.id, checked === true, descendantIds)}
           aria-label={translate("taskUI.selectTask", { id: task.id })}
         />
       </TableCell>
@@ -1461,12 +1689,46 @@ const TaskRow = React.memo(function TaskRow({
         <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
       </TableCell>
       <TableCell className={cn("font-medium", !visibleColumns.name && "hidden")}>
-        <div className="flex max-w-xs items-center gap-2">
-          <TaskNameEditor task={task} onRename={onRename} />
-          {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
-          {taskIsPinned(task) && (
-            <PinIcon className="text-primary size-4 shrink-0" aria-label={translate("taskUI.pinned")} />
-          )}
+        <div className="flex max-w-xs flex-col gap-1">
+          <div className="flex items-center gap-1.5">
+            {hasChildren ? (
+              <button
+                type="button"
+                onClick={() => onToggle(task.id)}
+                className="text-muted-foreground hover:text-foreground inline-flex size-5 shrink-0 items-center justify-center rounded"
+                aria-label={expanded ? translate("taskUI.collapseSubtasks") : translate("taskUI.expandSubtasks")}
+                aria-expanded={expanded}
+              >
+                <ChevronRightIcon className={cn("size-4 transition-transform", expanded && "rotate-90")} />
+              </button>
+            ) : (
+              <span className="inline-block size-5 shrink-0" aria-hidden="true" />
+            )}
+            {kind === "pivot" ? (
+              <LockIcon className="text-muted-foreground size-4 shrink-0" aria-label={kindLabel} />
+            ) : kind === "child" ? (
+              <GitBranchIcon className="text-muted-foreground size-4 shrink-0" aria-label={kindLabel} />
+            ) : (
+              <NetworkIcon className="text-muted-foreground size-4 shrink-0" aria-label={kindLabel} />
+            )}
+            <TaskNameEditor task={task} onRename={onRename} />
+            {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
+            {taskIsPinned(task) && (
+              <PinIcon className="text-primary size-4 shrink-0" aria-label={translate("taskUI.pinned")} />
+            )}
+            <Badge variant="outline" className="shrink-0 text-[10px]">
+              {kindLabel}
+            </Badge>
+            <span className="text-muted-foreground shrink-0 text-[10px] tabular-nums">
+              {translate("taskUI.levelBadge", { depth: task.task_depth ?? depth + 1 })}
+            </span>
+          </div>
+          <span className="text-muted-foreground truncate text-xs">
+            {task.parent_task_id ? `${translate("taskUI.parentTask")} #${task.parent_task_id}` : task.description}
+            {aggregate && aggregate.childCount > 0
+              ? ` · ${translate("taskUI.subtaskCount", { count: aggregate.childCount })}`
+              : ""}
+          </span>
         </div>
       </TableCell>
       <TableCell className={cn(!visibleColumns.remark && "hidden")}>
@@ -1489,13 +1751,25 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell className={cn(!visibleColumns.status && "hidden")}>
-        <StatusBadge domain="task" value={task.status} stopReason={task.stop_reason} dot />
+        <div className="flex flex-col gap-1">
+          <StatusBadge domain="task" value={task.status} stopReason={task.stop_reason} dot />
+          {aggregate && aggregate.childCount > 0 ? (
+            <span className="text-muted-foreground text-[10px] whitespace-nowrap">
+              {translate("taskUI.subtaskStatus", {
+                running: aggregate.childRunning,
+                done: aggregate.childDone,
+              })}
+            </span>
+          ) : null}
+        </div>
       </TableCell>
       <TableCell
         className={cn("text-muted-foreground text-center text-xs tabular-nums", !visibleColumns.progress && "hidden")}
       >
-        {typeof task.goals_total === "number" && task.goals_total > 0 ? (
-          `${task.goals_met}/${task.goals_total}`
+        {typeof effectiveGoalsTotal === "number" && effectiveGoalsTotal > 0 ? (
+          <span title={aggregate ? translate("taskUI.aggregateHint") : undefined}>
+            {effectiveGoalsMet}/{effectiveGoalsTotal}
+          </span>
         ) : (
           <span className="text-muted-foreground">—</span>
         )}
@@ -1503,7 +1777,7 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className={cn("text-center text-xs tabular-nums", !visibleColumns.findings && "hidden")}>
         {(() => {
           // Keep report severity counts visible while a merged folder awaits its own assessment.
-          const f = task.findings ?? task.distinct_findings;
+          const f = effectiveFindings ?? task.distinct_findings;
           const total = f ? f.critical + f.high + f.medium + f.low : 0;
           if (!f || (total === 0 && !task.distinct_findings?.total))
             return <span className="text-muted-foreground">0</span>;
@@ -1524,7 +1798,7 @@ const TaskRow = React.memo(function TaskRow({
               {seg(f.medium, "text-amber-600 dark:text-amber-400")}
               <span className="text-muted-foreground">/</span>
               {seg(f.low, "text-slate-600 dark:text-slate-400")}
-              {task.distinct_findings ? (
+              {task.distinct_findings && !aggregate ? (
                 <span className="ml-1 text-muted-foreground">
                   {translate("taskUI.findingCounts", {
                     count: task.distinct_findings.total,
@@ -1540,8 +1814,10 @@ const TaskRow = React.memo(function TaskRow({
         })()}
       </TableCell>
       <TableCell className={cn("text-center text-xs tabular-nums", !visibleColumns.inFlight && "hidden")}>
-        {task.in_flight && task.in_flight > 0 ? (
-          <span className="text-foreground font-medium">{task.in_flight}</span>
+        {effectiveInFlight && effectiveInFlight > 0 ? (
+          <span className="text-foreground font-medium" title={aggregate ? translate("taskUI.aggregateHint") : undefined}>
+            {effectiveInFlight}
+          </span>
         ) : (
           <span className="text-muted-foreground">0</span>
         )}

@@ -24,6 +24,10 @@ export interface Task {
   numeric_id?: number; // Underlying numeric identity when demo route IDs use aliases.
   distinct_findings?: FindingDistinctStats;
   id: string;
+  parent_task_id?: string | null;
+  root_task_id?: string | null;
+  task_kind?: "root" | "child" | "pivot";
+  task_depth?: number;
   remark?: string;
   worker_count?: number; // 本任务 Worker 数;0/缺省=用全局默认
   worker_actual_count?: number; // 当前存活的 Worker pool loops，含缩容退出中的 loops
@@ -71,6 +75,69 @@ export interface Task {
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   share_global_assets?: boolean; // opt-in global asset visibility; default false
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+}
+
+/** Target hierarchy row returned by /api/tasks/:id/targets. */
+export interface TaskTargetNode {
+  key: string;
+  parent?: string;
+  kind: "root_domain" | "subdomain" | "ip" | "site" | "service" | "none";
+  label: string;
+  visibility: "public" | "internal";
+  task_ids: string[];
+  findings: { total: number; critical: number; high: number; medium: number; low: number };
+  traffic: number;
+  services: number;
+  endpoints: number;
+  assets: number;
+  last_seen: string;
+}
+
+export interface TaskTargetsResult {
+  include_descendants: boolean;
+  tasks: Array<{
+    id: string;
+    name: string;
+    kind: "root" | "child" | "pivot";
+    status: string;
+    parent_task_id: string | null;
+  }>;
+  targets: TaskTargetNode[];
+  host_targets: Record<string, { key: string; label: string; task_ids: string[] }>;
+  totals: { findings: number; traffic: number; targets: number };
+}
+
+export interface BlackboardEntry {
+  id: string;
+  root_task_id: string;
+  task_id: string;
+  task_name: string;
+  task_kind: string;
+  scope: "global" | "task";
+  namespace: string;
+  key: string;
+  value: unknown;
+  visibility: "tree" | "root_only" | "local";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskDiscovery {
+  id: string;
+  root_task_id: string;
+  reporter_task_id: string | null;
+  target: string;
+  canonical_key: string;
+  target_kind: "subdomain" | "root_domain" | "ip" | "site" | "service";
+  reachability: "public" | "internal" | "unknown";
+  scope_verdict: "in_scope" | "out_of_scope" | "unknown";
+  status: "pending" | "accepted" | "duplicate" | "rejected" | "local";
+  owner_task_id: string | null;
+  reason: string;
+  evidence: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface TaskCategory {

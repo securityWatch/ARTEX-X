@@ -100,6 +100,7 @@ export async function getFinding(pool: Pool, id: number): Promise<Finding | null
 
 export interface ListFindingsFilter {
   taskId?: number;
+  taskIds?: number[];
   severity?: string;
   status?: string;
   q?: string;
@@ -114,6 +115,10 @@ function findingWhere(filter: ListFindingsFilter): { clause: string; params: unk
   if (filter.taskId !== undefined) {
     params.push(filter.taskId);
     where.push(`task_id = $${params.length}`);
+  }
+  if (filter.taskIds && filter.taskIds.length > 0) {
+    params.push(filter.taskIds);
+    where.push(`task_id = ANY($${params.length}::bigint[])`);
   }
   if (filter.severity) {
     params.push(filter.severity);
@@ -414,6 +419,7 @@ export interface FindingFilter {
   status?: string;
   vulnclass?: string;
   taskId?: string;
+  taskIds?: number[];
   query?: string;
   sort?: string; // "severity" | else time
   timeDirection?: string; // "asc" | "desc"
@@ -463,6 +469,10 @@ export function findingFilterWhere(f: FindingFilter): { clause: string; params: 
       params.push(tid);
       conds.push(`f.task_id = $${params.length}`);
     }
+  }
+  if (f.taskIds && f.taskIds.length > 0) {
+    params.push(f.taskIds);
+    conds.push(`f.task_id = ANY($${params.length}::bigint[])`);
   }
   const q = (f.query ?? "").trim();
   if (q !== "") {

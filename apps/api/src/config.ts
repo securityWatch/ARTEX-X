@@ -68,7 +68,7 @@ export function loadConfig(): AppConfig {
     componentDsn();
 
   const llm: LLMDefaults = {
-    provider: envStr("ARTEX_X_LLM_PROVIDER", envStr("ARTEX_X_LLM_PROVIDER")),
+    provider: envStr("ARTEX_X_LLM_PROVIDER"),
     model: envStr("ARTEX_X_LLM_MODEL"),
     baseUrl: envStr("ARTEX_X_LLM_BASE_URL"),
     // Keys may be supplied under several names; first non-empty wins.

@@ -127,6 +127,46 @@ describe("Session budget settlement", () => {
   });
 });
 
+describe("Session durable checkpoint hooks", () => {
+  it("rehydrates initial messages and reports messages/tool lifecycle", async () => {
+    const log: string[] = [];
+    const tools = [countingTool("explore", log)];
+    const { provider } = mockProvider([
+      { message: assistant("calling tool", [{ id: "t1", name: "explore", input: { q: 1 } }]), stopReason: "tool_use" },
+      { message: assistant("finished"), stopReason: "end" },
+    ]);
+    const messages: Message[] = [
+      { role: "user", content: "previous turn" },
+      { role: "assistant", content: "previous answer" },
+    ];
+    const seen: Message[] = [];
+    const starts: Array<{ id: string; name: string }> = [];
+    const results: Array<{ id: string; isError: boolean }> = [];
+    const session = new Session({
+      provider,
+      systemPrompt: "sys",
+      tools,
+      initialMessages: messages,
+      onMessage: (m) => {
+        seen.push(m);
+      },
+      onToolStart: (e) => {
+        starts.push({ id: e.id, name: e.name });
+      },
+      onToolResult: (e) => {
+        results.push({ id: e.id, isError: e.isError });
+      },
+    });
+    expect(session.messages).toHaveLength(2);
+    const events = await collect(session.prompt("continue"));
+    expect(events.find((e) => e.kind === "result")).toMatchObject({ kind: "result", reason: "completed", text: "finished" });
+    expect(session.messages).toHaveLength(6);
+    expect(seen.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(starts).toEqual([{ id: "t1", name: "explore" }]);
+    expect(results).toEqual([{ id: "t1", isError: false }]);
+  });
+});
+
 // Stream watchdog: a single stalled provider call (dead connect / half-open SSE read)
 // must be aborted by the per-turn idle timeout instead of wedging the whole run —
 // the root cause of tasks stuck in status "running" forever.

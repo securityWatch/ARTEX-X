@@ -239,6 +239,24 @@ export const PLAYBOOKS: Playbook[] = [
     verify: ["返回源码/配置/凭据/目录列表"],
     chain: ["从泄露配置提取 DB/JWT 密钥 → 伪造/直连。"],
   },
+  {
+    name: "nuclei模板扫描",
+    aka: ["nuclei", "模板扫描", "cve扫描", "poc扫描"],
+    tests: [
+      "先用 graph_overview / 资产确认目标技术栈指纹（iis / wordpress / nginx / tomcat / jenkins / spring 等）与已知端点。",
+      "按技术栈用 nuclei_scan 做【定向】选择：已知 CVE 用 templateIds，未知长尾用 tags；必须给出选择器，禁止裸跑全量。",
+      "默认 severity=high,critical；dos/intrusive/fuzzing 已被排除。命中后仍需本源工具/请求响应对照确证，再 report_finding；协议怪例(如 http.sys 多段 Range)改用专用工具。",
+    ],
+    payloads: [
+      `nuclei_scan({"target":"https://host","templateIds":["CVE-2026-105519"]})`,
+      `nuclei_scan({"target":"https://host","tags":["wordpress","cve"],"severity":"high,critical"})`,
+    ],
+    verify: [
+      "nuclei_scan 返回 hits 非空，且命中项能被单独请求/本源工具复现",
+      "命中证据(matched-at + extracted)与目标技术栈一致，不是泛化错误页",
+    ],
+    chain: ["nuclei 命中给出线索后，用平台对应类的手册/检查做精确复现与证据固化。"],
+  },
 ];
 
 function norm(s: string): string {

@@ -511,7 +511,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     exploration_id BIGINT NOT NULL UNIQUE
                      REFERENCES explorations(id) ON DELETE RESTRICT,
     status         TEXT NOT NULL DEFAULT 'created'
-                     CHECK (status IN ('created','running','paused','done','failed','timeout')),
+                     CHECK (status IN ('created','running','paused','queued','done','failed','timeout')),
     paused         BOOLEAN NOT NULL DEFAULT false,
     pause_reason   TEXT NOT NULL DEFAULT '',
     queued         BOOLEAN NOT NULL DEFAULT false,
@@ -522,6 +522,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     llm_chain_revision BIGINT NOT NULL DEFAULT 0,
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
+    parent_task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    root_task_id   BIGINT,
+    task_kind      TEXT NOT NULL DEFAULT 'root',
+    task_depth     INTEGER NOT NULL DEFAULT 1,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     no_result_seconds INTEGER NOT NULL DEFAULT 0,
     no_result_min_findings INTEGER NOT NULL DEFAULT 1,
@@ -583,6 +587,18 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_run_seconds BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_segment_started_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pause_reason TEXT NOT NULL DEFAULT '';
+-- 任务层级：根任务/子任务/内网枢轴。parent_task_id 是稳定的父子指针，
+-- root_task_id 冗余保存根任务便于一次查询整棵子树；旧任务全部视为根任务。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS root_task_id BIGINT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_kind TEXT NOT NULL DEFAULT 'root';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_depth INTEGER NOT NULL DEFAULT 1;
+UPDATE tasks SET task_depth = 1 WHERE task_depth IS NULL OR task_depth < 1;
+UPDATE tasks SET root_task_id = id WHERE root_task_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)
+    WHERE deleted_at IS NULL AND parent_task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_root ON tasks(root_task_id)
+    WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)
@@ -688,6 +704,75 @@ CREATE TABLE IF NOT EXISTS task_asset_links (
 CREATE INDEX IF NOT EXISTS idx_task_asset_links_asset ON task_asset_links(asset_id, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_asset_links_node ON task_asset_links(source_node_id)
     WHERE source_node_id IS NOT NULL;
+
+-- Discovery events are the only entry point for task splitting. A child reports
+-- a public target to the root task; the root dispatcher dedupes it through the
+-- unique (root_task_id, canonical_key) row and owns the create-child decision.
+-- Internal pivots are recorded with status='local' and never enter the root queue.
+CREATE TABLE IF NOT EXISTS discovery_events (
+    id                BIGSERIAL PRIMARY KEY,
+    root_task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    reporter_task_id  BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    target            TEXT NOT NULL,
+    canonical_key     TEXT NOT NULL,
+    target_kind       TEXT NOT NULL CHECK (target_kind IN ('subdomain','root_domain','ip','site','service')),
+    reachability      TEXT NOT NULL DEFAULT 'public' CHECK (reachability IN ('public','internal','unknown')),
+    scope_verdict     TEXT NOT NULL DEFAULT 'unknown' CHECK (scope_verdict IN ('in_scope','out_of_scope','unknown')),
+    status            TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','accepted','duplicate','rejected','local')),
+    owner_task_id     BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    reason            TEXT NOT NULL DEFAULT '',
+    evidence          TEXT NOT NULL DEFAULT '',
+    source            TEXT NOT NULL DEFAULT 'agent',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_discovery_root_key ON discovery_events(root_task_id, canonical_key);
+-- Older installations only allowed the four original target kinds; extend the
+-- check in place when the table already exists.
+ALTER TABLE discovery_events DROP CONSTRAINT IF EXISTS discovery_events_target_kind_check;
+ALTER TABLE discovery_events ADD CONSTRAINT discovery_events_target_kind_check
+    CHECK (target_kind IN ('subdomain','root_domain','ip','site','service'));
+CREATE INDEX IF NOT EXISTS idx_discovery_root_status ON discovery_events(root_task_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_discovery_reporter ON discovery_events(reporter_task_id, id);
+DROP TRIGGER IF EXISTS trg_discovery_events_upd ON discovery_events;
+CREATE TRIGGER trg_discovery_events_upd BEFORE UPDATE ON discovery_events
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Shared blackboard. global entries are owned by the root task and visible to the
+-- whole tree; task entries are visible to the owner and (optionally) the root.
+-- Entries are read live by root_task_id, so children need no copy step.
+CREATE TABLE IF NOT EXISTS task_blackboard (
+    id            BIGSERIAL PRIMARY KEY,
+    root_task_id  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    scope         TEXT NOT NULL DEFAULT 'task' CHECK (scope IN ('global','task')),
+    namespace     TEXT NOT NULL DEFAULT 'note',
+    key           TEXT NOT NULL,
+    value         JSONB NOT NULL DEFAULT '{}',
+    visibility    TEXT NOT NULL DEFAULT 'tree' CHECK (visibility IN ('tree','root_only','local')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (root_task_id, scope, task_id, namespace, key)
+);
+CREATE INDEX IF NOT EXISTS idx_blackboard_root ON task_blackboard(root_task_id, scope, visibility);
+CREATE INDEX IF NOT EXISTS idx_blackboard_task ON task_blackboard(task_id, id);
+DROP TRIGGER IF EXISTS trg_task_blackboard_upd ON task_blackboard;
+CREATE TRIGGER trg_task_blackboard_upd BEFORE UPDATE ON task_blackboard
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Paths that were only advertised through display:none / aria-hidden links.
+-- Findings whose evidence cites one of these paths are honeypot lures, not confirmed vulns.
+CREATE TABLE IF NOT EXISTS task_decoy_paths (
+    id            BIGSERIAL PRIMARY KEY,
+    root_task_id  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    path          TEXT NOT NULL,
+    source        TEXT NOT NULL DEFAULT 'hidden-link',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (root_task_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_task_decoy_paths_root ON task_decoy_paths(root_task_id);
+
 DROP TRIGGER IF EXISTS trg_task_asset_links_upd ON task_asset_links;
 CREATE TRIGGER trg_task_asset_links_upd BEFORE UPDATE ON task_asset_links
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1269,6 +1354,73 @@ CREATE TABLE IF NOT EXISTS server_logs (
     text       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_server_logs_id ON server_logs(id DESC);
+
+-- Security-sensitive request audit: admin login and task creation. Stores source
+-- address/forwarding headers, UA, short token fingerprint, and the created task id.
+CREATE TABLE IF NOT EXISTS request_audit (
+    id                BIGSERIAL PRIMARY KEY,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kind              TEXT NOT NULL,
+    method            TEXT NOT NULL,
+    path              TEXT NOT NULL,
+    status_code       INTEGER NOT NULL DEFAULT 0,
+    remote_addr       TEXT NOT NULL DEFAULT '',
+    forwarded_for     TEXT NOT NULL DEFAULT '',
+    user_agent        TEXT NOT NULL DEFAULT '',
+    token_fingerprint TEXT NOT NULL DEFAULT '',
+    username          TEXT NOT NULL DEFAULT '',
+    task_id           BIGINT,
+    request_id        TEXT NOT NULL DEFAULT '',
+    detail            JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS idx_request_audit_created ON request_audit(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_audit_kind ON request_audit(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_audit_task ON request_audit(task_id) WHERE task_id IS NOT NULL;
+
+-- Durable worker conversations. A row is created when a worker starts an intent;
+-- every user/assistant/tool message is appended immediately so a service restart
+-- can rehydrate the exact conversation instead of starting the intent from zero.
+CREATE TABLE IF NOT EXISTS worker_sessions (
+    id              BIGSERIAL PRIMARY KEY,
+    session_key     TEXT NOT NULL UNIQUE,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id  BIGINT NOT NULL,
+    intent_id       BIGINT NOT NULL,
+    worker          TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'running'
+                      CHECK (status IN ('running','interrupted','completed','failed')),
+    messages        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    error           TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_worker_sessions_intent
+  ON worker_sessions(task_id, intent_id, status, id DESC);
+
+-- Individual tool invocations. Running rows left behind by a crash are marked
+-- interrupted on rehydrate; their output/status is preserved for the UI and the
+-- LLM is given an explicit synthetic tool_result so it can decide whether retry.
+CREATE TABLE IF NOT EXISTS worker_tool_runs (
+    id           BIGSERIAL PRIMARY KEY,
+    session_key  TEXT NOT NULL REFERENCES worker_sessions(session_key) ON DELETE CASCADE,
+    task_id      BIGINT NOT NULL,
+    intent_id    BIGINT NOT NULL,
+    tool_use_id  TEXT NOT NULL,
+    tool         TEXT NOT NULL,
+    input        JSONB,
+    status       TEXT NOT NULL DEFAULT 'running'
+                   CHECK (status IN ('running','completed','failed','interrupted')),
+    output       TEXT NOT NULL DEFAULT '',
+    is_error     BOOLEAN NOT NULL DEFAULT false,
+    started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at  TIMESTAMPTZ,
+    duration_ms  BIGINT NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_worker_tool_runs_call
+  ON worker_tool_runs(session_key, tool_use_id);
+CREATE INDEX IF NOT EXISTS idx_worker_tool_runs_intent
+  ON worker_tool_runs(task_id, intent_id, id DESC);
 
 -- Independent /btw history and the latest provider-ready main checkpoint.
 CREATE TABLE IF NOT EXISTS side_question_sessions (

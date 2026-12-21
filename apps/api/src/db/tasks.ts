@@ -4,7 +4,8 @@ import { cleanText, exec, query, queryOne, toNum, withTx } from "./query.js";
 // Task repository (mirrors db/task_*.go). Tasks own an exploration_id (the
 // reasoning graph) and carry lifecycle, LLM chain, and scheduling state.
 
-export type TaskStatus = "created" | "running" | "paused" | "done" | "failed" | "timeout";
+export type TaskStatus = "created" | "running" | "paused" | "queued" | "done" | "failed" | "timeout";
+export type TaskKind = "root" | "child" | "pivot";
 
 export interface Task {
   id: number;
@@ -24,6 +25,10 @@ export interface Task {
   llmChainRevision: number;
   companyId: number | null;
   parentRef: string | null;
+  parentTaskId: number | null;
+  rootTaskId: number | null;
+  taskKind: TaskKind;
+  taskDepth: number;
   timeoutSeconds: number;
   stopReason: string;
   planHeartbeatSeconds: number;
@@ -61,6 +66,10 @@ interface TaskRow extends QueryResultRow {
   llm_chain_revision: string;
   company_id: string | null;
   parent_ref: string | null;
+  parent_task_id: string | null;
+  root_task_id: string | null;
+  task_kind: TaskKind;
+  task_depth: number;
   timeout_seconds: number;
   stop_reason: string;
   plan_heartbeat_seconds: number;
@@ -82,7 +91,8 @@ interface TaskRow extends QueryResultRow {
 
 const TASK_COLS = `id, name, category_id, description, goal, exploration_id, status, paused, pause_reason,
   queued, queued_at, queue_mode, llm_profile_id, active_llm_profile_id, llm_chain_revision, company_id,
-  parent_ref, timeout_seconds, stop_reason, plan_heartbeat_seconds, coverage_enabled, worker_count,
+  parent_ref, parent_task_id, root_task_id, task_kind, task_depth, timeout_seconds, stop_reason, plan_heartbeat_seconds,
+  coverage_enabled, worker_count,
   share_global_assets, remark, pinned_at, first_run_at, deadline_at, active_run_seconds,
   run_segment_started_at, archived_at, deleted_at, completed_at, created_at, updated_at`;
 
@@ -109,6 +119,10 @@ export function mapTask(r: TaskRow): Task {
     llmChainRevision: toNum(r.llm_chain_revision),
     companyId: nullableNum(r.company_id),
     parentRef: r.parent_ref,
+    parentTaskId: nullableNum(r.parent_task_id),
+    rootTaskId: nullableNum(r.root_task_id),
+    taskKind: r.task_kind ?? "root",
+    taskDepth: r.task_depth ?? 1,
     timeoutSeconds: r.timeout_seconds,
     stopReason: r.stop_reason,
     planHeartbeatSeconds: r.plan_heartbeat_seconds,
@@ -136,6 +150,10 @@ export interface CreateTaskInput {
   explorationId: number;
   categoryId?: number | null;
   companyId?: number | null;
+  parentTaskId?: number | null;
+  rootTaskId?: number | null;
+  taskKind?: TaskKind;
+  taskDepth?: number;
   llmProfileId?: number | null;
   workerCount?: number;
   timeoutSeconds?: number;
@@ -151,8 +169,9 @@ export async function createTask(pool: Pool, input: CreateTaskInput): Promise<Ta
   const row = await queryOne<TaskRow>(
     pool,
     `INSERT INTO tasks(name, description, goal, exploration_id, category_id, company_id, llm_profile_id,
-        worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused,
+        parent_ref, parent_task_id, root_task_id, task_kind, task_depth)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
      RETURNING ${TASK_COLS}`,
     [
       cleanText(input.name ?? ""),
@@ -169,9 +188,19 @@ export async function createTask(pool: Pool, input: CreateTaskInput): Promise<Ta
       input.shareGlobalAssets ?? false,
       cleanText(input.remark ?? ""),
       input.paused ?? false,
+      input.parentTaskId ? String(input.parentTaskId) : null,
+      input.parentTaskId ?? null,
+      input.rootTaskId ?? null,
+      input.taskKind ?? (input.parentTaskId ? "child" : "root"),
+      input.taskDepth ?? 1,
     ],
   );
-  return mapTask(row!);
+  const task = mapTask(row!);
+  if (task.rootTaskId === null) {
+    await exec(pool, `UPDATE tasks SET root_task_id = $1 WHERE id = $1`, [task.id]);
+    task.rootTaskId = task.id;
+  }
+  return task;
 }
 
 export type CreateTaskWithExplorationInput = Omit<CreateTaskInput, "explorationId">;
@@ -206,8 +235,9 @@ export async function createTaskWithExploration(
     const row = await queryOne<TaskRow>(
       tx,
       `INSERT INTO tasks(name, description, goal, exploration_id, category_id, company_id, llm_profile_id,
-          worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+          worker_count, timeout_seconds, coverage_enabled, plan_heartbeat_seconds, share_global_assets, remark, paused,
+          parent_ref, parent_task_id, root_task_id, task_kind, task_depth)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
        RETURNING ${TASK_COLS}`,
       [
         cleanText(input.name ?? ""),
@@ -224,9 +254,19 @@ export async function createTaskWithExploration(
         input.shareGlobalAssets ?? false,
         cleanText(input.remark ?? ""),
         input.paused ?? false,
+        input.parentTaskId ? String(input.parentTaskId) : null,
+        input.parentTaskId ?? null,
+        input.rootTaskId ?? null,
+        input.taskKind ?? (input.parentTaskId ? "child" : "root"),
+        input.taskDepth ?? 1,
       ],
     );
-    return mapTask(row!);
+    const task = mapTask(row!);
+    if (task.rootTaskId === null) {
+      await exec(tx, `UPDATE tasks SET root_task_id = $1 WHERE id = $1`, [task.id]);
+      task.rootTaskId = task.id;
+    }
+    return task;
   });
 }
 
@@ -244,6 +284,125 @@ export async function getTask(pool: Pool, id: number): Promise<Task | null> {
 export async function getTaskAny(pool: Pool, id: number): Promise<Task | null> {
   const row = await queryOne<TaskRow>(pool, `SELECT ${TASK_COLS} FROM tasks WHERE id = $1`, [id]);
   return row ? mapTask(row) : null;
+}
+
+/** Returns `id` plus every live descendant task (recursive parent_task_id walk). */
+export async function taskDescendantIds(pool: Pool, id: number): Promise<number[]> {
+  const rows = await query<{ id: string }>(
+    pool,
+    `WITH RECURSIVE task_tree AS (
+       SELECT id FROM tasks WHERE id = $1 AND deleted_at IS NULL
+       UNION ALL
+       SELECT child.id
+         FROM tasks child
+         JOIN task_tree parent ON child.parent_task_id = parent.id
+        WHERE child.deleted_at IS NULL
+     )
+     SELECT id FROM task_tree`,
+    [id],
+  );
+  return rows.map((r) => toNum(r.id));
+}
+
+/** 1-based depth (root=1). Uses the stored task_depth first. */
+export async function taskDepth(pool: Pool, id: number): Promise<number> {
+  const row = await queryOne<{ task_depth: number }>(
+    pool,
+    `SELECT task_depth FROM tasks WHERE id = $1 AND deleted_at IS NULL`,
+    [id],
+  );
+  return row?.task_depth ?? 0;
+}
+
+/** Whether a task has any live child (port child or pivot). */
+export async function hasChildTasks(pool: Pool, id: number): Promise<boolean> {
+  const row = await queryOne<{ exists: boolean }>(
+    pool,
+    `SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_task_id = $1 AND deleted_at IS NULL) AS exists`,
+    [id],
+  );
+  return !!row?.exists;
+}
+
+/** Whether a task has a live child still doing work. */
+export async function hasActiveChildTasks(pool: Pool, id: number): Promise<boolean> {
+  const row = await queryOne<{ exists: boolean }>(
+    pool,
+    `SELECT EXISTS(
+       SELECT 1 FROM tasks
+        WHERE parent_task_id = $1 AND deleted_at IS NULL
+          AND status IN ('created','running','paused','queued')
+     ) AS exists`,
+    [id],
+  );
+  return !!row?.exists;
+}
+
+/**
+ * Task ids whose data is visible from `task`. Root tasks do not see pivot-task
+ * findings/traffic (pivots are reachable only through their reporting child);
+ * children see their own pivots.
+ */
+export async function taskVisibleIds(pool: Pool, task: Task, includeDescendants: boolean): Promise<number[]> {
+  if (!includeDescendants) return [task.id];
+  const ids = await taskDescendantIds(pool, task.id);
+  if (task.parentTaskId !== null) return ids;
+  const rows = await query<{ id: string }>(
+    pool,
+    `SELECT id FROM tasks WHERE id = ANY($1::bigint[]) AND task_kind <> 'pivot'`,
+    [ids],
+  );
+  return rows.map((r) => toNum(r.id));
+}
+
+/** Loads many live tasks by id (order not preserved). */
+export async function listTasksByIds(pool: Pool, ids: number[]): Promise<Task[]> {
+  if (ids.length === 0) return [];
+  const rows = await query<TaskRow>(
+    pool,
+    `SELECT ${TASK_COLS} FROM tasks WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL`,
+    [ids],
+  );
+  return rows.map(mapTask);
+}
+
+/**
+ * Tasks that were live when the previous process exited. A graceful shutdown
+ * parks an engine as paused with reason "shutdown"; a crash leaves status
+ * "running". Manual pauses are deliberately not resumed.
+ */
+export async function listResumableTasks(pool: Pool): Promise<Task[]> {
+  const rows = await query<TaskRow>(
+    pool,
+    `SELECT ${TASK_COLS} FROM tasks
+      WHERE deleted_at IS NULL
+        AND archived_at IS NULL
+        AND (
+          status = 'running'
+          OR (status = 'paused' AND pause_reason IN ('shutdown','service_restart'))
+        )
+      ORDER BY id`,
+  );
+  return rows.map(mapTask);
+}
+
+/**
+ * Copies the parent's operation constraints and authorized scope into a newly
+ * created child. This is a creation-time snapshot: later parent edits are not
+ * propagated yet, but the child never starts with a wider context than its
+ * parent and can only add stricter local rules.
+ */
+export async function inheritTaskContext(pool: Pool, childTaskId: number, parentTaskId: number): Promise<void> {
+  // Constraints are read live from the ancestor chain (listEffectiveConstraints),
+  // so no copy is made here — copying would duplicate parent rules on every edit.
+  await exec(
+    pool,
+    `INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
+     SELECT $1, kind, company_id, domain, net, value, 'auto', 'inherited from parent task #' || $2::bigint::text
+       FROM task_scope WHERE task_id = $2::bigint
+     ON CONFLICT DO NOTHING`,
+    [childTaskId, parentTaskId],
+  );
 }
 
 /** Finds the task that owns an exploration (exploration_id is UNIQUE). */
@@ -431,7 +590,7 @@ export async function markRunning(pool: Pool, id: number): Promise<void> {
     pool,
     `UPDATE tasks SET status = 'running', paused = false, pause_reason = '',
        first_run_at = COALESCE(first_run_at, now()),
-       run_segment_started_at = COALESCE(run_segment_started_at, now())
+       run_segment_started_at = now()
      WHERE id = $1 AND deleted_at IS NULL`,
     [id],
   );
@@ -445,6 +604,26 @@ export async function settleRunSegment(pool: Pool, id: number): Promise<void> {
        active_run_seconds = active_run_seconds + COALESCE(EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint, 0),
        run_segment_started_at = NULL
      WHERE id = $1 AND run_segment_started_at IS NOT NULL`,
+    [id],
+  );
+}
+
+/**
+ * Crash-safe variant used before resuming a task: the last activity timestamp is
+ * the best available "alive until" marker, so downtime after a crash is not
+ * charged as scan time. Tasks with no activity simply keep their prior total.
+ */
+export async function settleInterruptedRunSegment(pool: Pool, id: number): Promise<void> {
+  await exec(
+    pool,
+    `UPDATE tasks t SET
+       active_run_seconds = active_run_seconds + GREATEST(0, EXTRACT(EPOCH FROM (
+         COALESCE((SELECT MAX(a.created_at) FROM activity a WHERE a.exploration_id = t.exploration_id),
+                  t.run_segment_started_at)
+         - t.run_segment_started_at
+       ))::bigint),
+       run_segment_started_at = NULL
+     WHERE t.id = $1 AND t.run_segment_started_at IS NOT NULL`,
     [id],
   );
 }

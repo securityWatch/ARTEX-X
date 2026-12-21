@@ -9,6 +9,11 @@ export interface ToolContext {
   intentId?: number;
   workingDir?: string;
   env?: Record<string, string>;
+  /** Optional filesystem jail for builtin Read/Write/Edit/LS/Glob/Grep. */
+  allowedRoots?: string[];
+  /** Run shell commands under this uid/gid when the API process is root. */
+  workerUid?: number;
+  workerGid?: number;
 }
 
 export interface ToolResult {

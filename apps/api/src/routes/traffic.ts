@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Db } from "../db/pool.js";
 import { getBool } from "../db/settings.js";
 import { hostsByTaskScope } from "../db/assets.js";
+import { getTask, taskVisibleIds } from "../db/tasks.js";
 import { queryInt, queryStr, writeErr, writeJSON } from "../http.js";
 import { resolveTask } from "./resolveTask.js";
 import { trafficDTOs } from "../dto/traffic.js";
@@ -32,6 +33,18 @@ async function scopeTask(pool: Db, raw: string): Promise<{ id: number } | null> 
   return task ? { id: task.id } : null;
 }
 
+/** Host scope for one task, optionally including every descendant task. */
+async function taskHostScope(pool: Db, taskId: number, includeDescendants: boolean): Promise<string[]> {
+  const task = await getTask(pool, taskId);
+  if (!task) return [];
+  const ids = await taskVisibleIds(pool, task, includeDescendants);
+  const hosts = new Set<string>();
+  for (const id of ids) {
+    for (const host of await hostsByTaskScope(pool, id)) hosts.add(host);
+  }
+  return [...hosts].sort();
+}
+
 export function trafficRoutes(app: FastifyInstance, deps: TrafficDeps): void {
   const { pool } = deps;
   const getTraffic = deps.traffic;
@@ -48,15 +61,17 @@ export function trafficRoutes(app: FastifyInstance, deps: TrafficDeps): void {
 
     let taskHosts: string[] | undefined;
     let taskScoped = false;
+    let includeDescendants = false;
     const rawTaskId = queryStr(req, "task_id").trim();
     if (rawTaskId !== "") {
       taskScoped = true;
+      includeDescendants = queryStr(req, "include_descendants") === "1";
       const t = await scopeTask(pool, rawTaskId);
       if (!t) {
         writeErr(reply, 404, "task not found");
         return;
       }
-      taskHosts = await hostsByTaskScope(pool, t.id);
+      taskHosts = await taskHostScope(pool, t.id, includeDescendants);
     }
     if (taskScoped && (taskHosts ?? []).length === 0) {
       writeJSON(reply, 200, { enabled, proxy: traffic.proxyAddr(), count: 0, total: 0, page, size, exchanges: [] });
@@ -85,6 +100,7 @@ export function trafficRoutes(app: FastifyInstance, deps: TrafficDeps): void {
       total,
       page,
       size,
+      include_descendants: includeDescendants,
       exchanges: trafficDTOs(rows),
     });
   });
@@ -102,7 +118,7 @@ export function trafficRoutes(app: FastifyInstance, deps: TrafficDeps): void {
         writeErr(reply, 404, "task not found");
         return;
       }
-      const hosts = await hostsByTaskScope(pool, t.id);
+      const hosts = await taskHostScope(pool, t.id, queryStr(req, "include_descendants") === "1");
       writeJSON(reply, 200, { hosts: hosts.length > 0 ? traffic.hostsForScope(hosts) : [] });
       return;
     }

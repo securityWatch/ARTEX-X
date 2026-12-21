@@ -16,6 +16,11 @@ export interface Constraint {
   createdAt: Date;
 }
 
+export interface EffectiveConstraint extends Constraint {
+  taskId: number;
+  depth: number;
+}
+
 interface ConstraintRow extends QueryResultRow {
   id: string;
   exploration_id: string;
@@ -59,6 +64,38 @@ export async function listConstraints(pool: Pool, explorationId: number): Promis
     [explorationId],
   );
   return rows.map(mapConstraint);
+}
+
+/**
+ * Constraints that apply to a task, including every live ancestor. The root is
+ * depth 0, its child depth 1, etc. Reading the chain at call time means a later
+ * parent edit is visible to descendants without a copy/propagation job.
+ */
+export async function listEffectiveConstraints(pool: Pool, explorationId: number): Promise<EffectiveConstraint[]> {
+  const rows = await query<ConstraintRow & { task_id: string; depth: string }>(
+    pool,
+    `WITH RECURSIVE chain AS (
+       SELECT t.id AS task_id, t.parent_task_id, t.exploration_id, 0 AS depth
+         FROM tasks t
+        WHERE t.exploration_id = $1 AND t.deleted_at IS NULL
+       UNION ALL
+       SELECT parent.id, parent.parent_task_id, parent.exploration_id, child.depth + 1
+         FROM tasks parent
+         JOIN chain child ON parent.id = child.parent_task_id
+        WHERE parent.deleted_at IS NULL
+     )
+     SELECT tc.id, tc.exploration_id, tc.kind, tc.text, tc.origin, tc.created_at,
+            chain.task_id, chain.depth
+       FROM task_constraints tc
+       JOIN chain ON tc.exploration_id = chain.exploration_id
+      ORDER BY chain.depth DESC, tc.id`,
+    [explorationId],
+  );
+  return rows.map((r) => ({
+    ...mapConstraint(r),
+    taskId: toNum(r.task_id),
+    depth: toNum(r.depth),
+  }));
 }
 
 export async function deleteConstraint(pool: Pool, id: number): Promise<void> {

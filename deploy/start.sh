@@ -6,6 +6,13 @@ set -euo pipefail
 
 export NODE_ENV=production
 
+# Worker isolation at the filesystem boundary: the API runs as root and keeps
+# access to keys/traffic/other tasks, while worker shell commands run as uid
+# 10001. Only the active task directory is chowned to the worker at execution.
+chmod 711 /app/data /app/data/tasks 2>/dev/null || true
+chmod 700 /app/keys /app/skills /app/data/traffic /app/data/evidence /app/data/archives 2>/dev/null || true
+find /app/data/tasks -mindepth 1 -maxdepth 1 -type d -exec chmod 700 {} + 2>/dev/null || true
+
 node /app/apps/api/dist/index.js &
 API_PID=$!
 

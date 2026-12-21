@@ -274,6 +274,19 @@ export async function listAssets(pool: Pool, filter: ListAssetsFilter = {}): Pro
   return rows.map(mapAsset);
 }
 
+/** Lists assets associated with any of the given tasks (task_ids overlap). */
+export async function listAssetsByTaskIds(pool: Pool, taskIds: number[], limit = 5000): Promise<Asset[]> {
+  if (taskIds.length === 0) return [];
+  const rows = await query<AssetRow>(
+    pool,
+    `SELECT ${ASSET_COLS} FROM assets
+      WHERE task_ids && $1::bigint[]
+      ORDER BY last_seen DESC LIMIT $2`,
+    [taskIds, limit],
+  );
+  return rows.map(mapAsset);
+}
+
 /** Counts assets (optionally scoped to a task or type). */
 export async function countAssets(pool: Pool, filter: ListAssetsFilter = {}): Promise<number> {
   const where: string[] = [];

@@ -23,7 +23,7 @@ import {
 } from "../db/findings.js";
 import { assetsByIds, type Asset } from "../db/assets.js";
 import { buildFindingAssetTree } from "../db/findingAssets.js";
-import { getTask } from "../db/tasks.js";
+import { getTask, taskVisibleIds } from "../db/tasks.js";
 import { activityDTO } from "../dto/activity.js";
 import { edgeDTOs, taskNodeDTO, taskNodeDTOs } from "../dto/exploration.js";
 import { findingAssetDTOs, findingFromDB, type FindingAssetDTO } from "../dto/finding.js";
@@ -237,7 +237,9 @@ export function explorationRoutes(app: FastifyInstance, deps: ExplorationRoutesD
     }
     const task = await resolveTask(pool, taskRaw);
     if (!task) return writeJSON(reply, 200, []);
-    const fs = await listFindings(pool, { taskId: task.id, limit: 500 });
+    const includeDescendants = queryStr(req, "include_descendants") === "1";
+    const taskIds = await taskVisibleIds(pool, task, includeDescendants);
+    const fs = await listFindings(pool, { taskIds, limit: 1000 });
     const assetMap = await resolveAssetMap(pool, fs.flatMap((f) => f.assetIds));
     return writeJSON(reply, 200, fs.map((f) => findingFromDB(f, assetMap)));
   });

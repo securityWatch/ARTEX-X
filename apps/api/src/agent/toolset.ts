@@ -4,10 +4,27 @@ import { builtinTools } from "@artex-x/norma";
 import type { ExplorationStore, Node } from "../db/exploration.js";
 import { countAssets, insertAssets, listAssets, type AssetInput, type AssetType } from "../db/assets.js";
 import { insertFinding, listFindings } from "../db/findings.js";
-import { addTaskScope, type ScopeKind } from "../db/scope.js";
+import { addTaskScope, listTaskScope, type ScopeKind } from "../db/scope.js";
 import { addConstraint, type ConstraintKind } from "../db/constraints.js";
+import { checkDiscoveryScope, reportAssetDiscoveries } from "../db/discovery.js";
+import { reportDiscovery } from "../db/discovery.js";
+import { listBlackboard, writeBlackboard } from "../db/blackboard.js";
+import { getTask } from "../db/tasks.js";
 import { findPlaybook, renderAllPlaybooks, renderPlaybook, renderPlaybookIndex } from "./playbooks.js";
 import { computeCoverage } from "./coverage.js";
+import { nucleiScan } from "./checks/nuclei.js";
+import { iisPathEquivDisclose } from "./checks/iisDisclose.js";
+import { iis2bleedProbe } from "./checks/iis2bleed.js";
+import {
+  buildRequestPolicy,
+  checkBashRequest,
+  extractHiddenDecoyPaths,
+  extractHttpUrls,
+  looksLikeDecoyFinding,
+  matchDecoyPathInEvidence,
+  urlAllowed,
+  type RequestPolicy,
+} from "./request-policy.js";
 
 // Dual-graph write-back tools (ported from agent/toolset + tools.go/tools_insert.go).
 // A ToolSet is bound to one task's exploration store; every tool call writes to the
@@ -109,6 +126,11 @@ export class ToolSet {
   private capturedEndpoints = new Set<string>();
   /** Base origin for resolving relative route tokens (memoized; "" = unresolved). */
   private endpointBase: string | null | undefined = undefined;
+  /** Root task id / per-host scope verdict cache for capture filtering. */
+  private rootTaskIdCache: number | null = null;
+  /** Hard egress/write policy, derived once from user-authored task text + scope. */
+  private requestPolicyCache: Promise<RequestPolicy> | null = null;
+  private readonly hostScopeCache = new Map<string, boolean>();
 
   constructor(private readonly d: ToolSetDeps) {
     if (d.targetUrl) {
@@ -122,6 +144,65 @@ export class ToolSet {
 
   get store(): ExplorationStore {
     return this.d.store;
+  }
+
+  /** Returns true when `host` is inside the root task's authorized scope. */
+  private async hostInScope(host: string): Promise<boolean> {
+    const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (h === "") return false;
+    const cached = this.hostScopeCache.get(h);
+    if (cached !== undefined) return cached;
+    let allowed = true;
+    try {
+      if (this.rootTaskIdCache === null) {
+        const task = await getTask(this.d.pool, this.d.taskId);
+        this.rootTaskIdCache = task ? (task.rootTaskId ?? task.id) : this.d.taskId;
+      }
+      const verdict = await checkDiscoveryScope(
+        this.d.pool,
+        this.rootTaskIdCache,
+        h,
+        /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) ? "ip" : "subdomain",
+      );
+      allowed = verdict !== "out_of_scope";
+    } catch {
+      allowed = true; // scope lookup failure must not stop legitimate work
+    }
+    this.hostScopeCache.set(h, allowed);
+    return allowed;
+  }
+
+  private hostOfAsset(a: AssetInput): string {
+    if (a.type === "endpoint" && a.url) {
+      try {
+        return new URL(a.url).hostname;
+      } catch {
+        return "";
+      }
+    }
+    if (a.type === "service" && a.url) {
+      try {
+        return new URL(a.url).hostname;
+      } catch {
+        /* fall through */
+      }
+    }
+    return (a.ip || a.domain || "").trim();
+  }
+
+  /** Drops assets whose host is outside the root task's authorized scope. */
+  private async filterInScopeAssets(inputs: AssetInput[]): Promise<{ kept: AssetInput[]; skipped: number }> {
+    const kept: AssetInput[] = [];
+    let skipped = 0;
+    for (const a of inputs) {
+      const host = this.hostOfAsset(a);
+      if (host !== "" && !(await this.hostInScope(host))) {
+        skipped += 1;
+        continue;
+      }
+      kept.push(a);
+    }
+    return { kept, skipped };
   }
 
   // --- graph overview -------------------------------------------------------
@@ -619,6 +700,13 @@ export class ToolSet {
         const evidence = strField(o, "evidence");
         const intentId = Number(o.intent_id) > 0 ? Number(o.intent_id) : this.d.ownerNode;
         const assetIds = numArray(o, "asset_ids");
+        if (looksLikeDecoyFinding({ name, summary, evidence })) {
+          return errText("疑似蜜罐/诱饵证据，不能作为 confirmed finding；请用 record_fact 记录为 observation，并在 summary 标注“疑似诱饵/不可信”。");
+        }
+        const decoyPath = await this.decoyPathInEvidence(evidence);
+        if (decoyPath) {
+          return errText(`证据引用了隐藏诱饵路径 ${decoyPath}，不能作为 confirmed finding；请用 record_fact 记录为 observation。`);
+        }
         const payload: Record<string, unknown> = { name, vulnclass, severity, summary, evidence };
         const nodeId = await this.d.store.addNode("finding", payload, 8, "confirmed", this.d.worker || "worker", assetIds);
         if (intentId > 0) await this.d.store.link(intentId, "yields", nodeId);
@@ -740,12 +828,133 @@ export class ToolSet {
           return inp;
         });
         try {
-          const ids = await insertAssets(this.d.pool, this.d.taskId, inputs);
+          const { kept, skipped } = await this.filterInScopeAssets(inputs);
+          const ids = await insertAssets(this.d.pool, this.d.taskId, kept);
           this.writes.assets += ids.length;
+          void reportAssetDiscoveries(this.d.pool, this.d.taskId, kept).catch(() => {
+            /* discovery reporting is best-effort */
+          });
           this.d.notify?.();
-          return jsonResult({ results: ids.map((id, i) => ({ index: i, id, type: inputs[i]?.type ?? "" })) });
+          return jsonResult({
+            results: ids.map((id, i) => ({ index: i, id, type: kept[i]?.type ?? "" })),
+            skipped_out_of_scope: skipped,
+          });
         } catch (e) {
           return errText("insert_assets 失败: " + (e instanceof Error ? e.message : String(e)));
+        }
+      },
+    };
+  }
+
+  private boardReadTool(): CoreTool {
+    return {
+      name: "board_read",
+      description:
+        "读取任务树共享黑板：主任务的 global 条目 + 本任务条目（主任务还可读子任务非 local 条目）。用于共享约束、凭据线索、已确认路径、待办与结论，避免重复探索。",
+      inputSchema: objectSchema({ namespace: str("可选：只看某个命名空间，如 note/credential/route") }),
+      isReadOnly: true,
+      call: async (input: unknown): Promise<ToolResult> => {
+        const task = await getTask(this.d.pool, this.d.taskId);
+        if (!task) return errText("任务不存在");
+        const namespace = strField(asRecord(input), "namespace").toLowerCase();
+        const entries = await listBlackboard(this.d.pool, task, true);
+        const filtered = namespace
+          ? entries.filter((entry) => entry.namespace.toLowerCase() === namespace)
+          : entries;
+        return jsonResult(
+          filtered.map((entry) => ({
+            id: String(entry.id),
+            scope: entry.scope,
+            namespace: entry.namespace,
+            key: entry.key,
+            value: entry.value,
+            visibility: entry.visibility,
+            task_id: String(entry.taskId),
+            task_name: entry.taskName ?? "",
+            updated_at: entry.updatedAt.toISOString(),
+          })),
+        );
+      },
+    };
+  }
+
+  private boardWriteTool(): CoreTool {
+    return {
+      name: "board_write",
+      description:
+        "写共享黑板。子任务默认写自己的 task 条目；只有主任务能写 global。用于把跨任务有用的约束、凭据线索、攻击路径、结论发布给子树；敏感内容用 visibility=local。",
+      inputSchema: objectSchema(
+        {
+          key: str("条目 key，唯一"),
+          value: { type: "object", description: "条目 JSON 值" },
+          scope: str("global 或 task；子任务只能 task"),
+          visibility: str("tree（默认）/ root_only / local"),
+          namespace: str("命名空间，默认 note"),
+        },
+        ["key"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const task = await getTask(this.d.pool, this.d.taskId);
+        if (!task) return errText("任务不存在");
+        const o = asRecord(input);
+        try {
+          const entry = await writeBlackboard(this.d.pool, task, {
+            key: strField(o, "key"),
+            value: o.value,
+            scope: strField(o, "scope") === "global" ? "global" : "task",
+            visibility:
+              strField(o, "visibility") === "root_only" || strField(o, "visibility") === "local"
+                ? (strField(o, "visibility") as "root_only" | "local")
+                : "tree",
+            namespace: strField(o, "namespace") || "note",
+          });
+          this.d.notify?.();
+          return jsonResult({ id: String(entry.id), scope: entry.scope, key: entry.key });
+        } catch (error) {
+          return errText(error instanceof Error ? error.message : String(error));
+        }
+      },
+    };
+  }
+
+  private reportDiscoveryTool(): CoreTool {
+    return {
+      name: "report_discovery",
+      description:
+        "上报新发现的子域名/公网 IP/内网 IP。公网目标进入主任务派发队列并由主任务统一去重/判界；内网目标只留在当前子任务，不向主任务申请派发。工具只记录事件，不直接建任务。",
+      inputSchema: objectSchema(
+        {
+          target: str("域名或 IP（不要带 scheme/path）"),
+          target_kind: str("subdomain / root_domain / ip"),
+          evidence: str("可选：发现依据/命令输出摘要"),
+        },
+        ["target", "target_kind"],
+      ),
+      call: async (input: unknown): Promise<ToolResult> => {
+        const task = await getTask(this.d.pool, this.d.taskId);
+        if (!task) return errText("任务不存在");
+        const o = asRecord(input);
+        const target = strField(o, "target");
+        const kind = strField(o, "target_kind");
+        if (target === "" || !["subdomain", "root_domain", "ip", "service"].includes(kind)) {
+          return errText("target 必填，target_kind 必须是 subdomain/root_domain/ip/service");
+        }
+        try {
+          const event = await reportDiscovery(this.d.pool, task, {
+            target,
+            targetKind: kind as "subdomain" | "root_domain" | "ip" | "service",
+            source: "agent",
+            evidence: strField(o, "evidence"),
+          });
+          this.d.notify?.();
+          return jsonResult({
+            id: String(event.id),
+            status: event.status,
+            reachability: event.reachability,
+            scope_verdict: event.scopeVerdict,
+          });
+        } catch (error) {
+          return errText(error instanceof Error ? error.message : String(error));
         }
       },
     };
@@ -824,15 +1033,19 @@ export class ToolSet {
       // 注意：planner 不暴露 add_hint。hint 是「人/主 agent 手动留给 worker 的便签」，
       // 由 planner 生成会变成游离节点污染探索图起点（对齐参考 PlannerTools）。
       this.recordDigest(),
+      this.boardReadTool(),
+      this.boardWriteTool(),
+      this.reportDiscoveryTool(),
       ...builtinTools().filter((t) => ["Read", "LS", "Glob", "Grep", "Bash"].includes(t.name)),
-    ];
+    ].map((t) => this.withRequestGuard(t));
   }
 
   /** Upserts any not-yet-seen plausible IPv4s found in `text` as ip assets. */
-  private captureIpsFrom(s: string): void {
+  private async captureIpsFrom(s: string): Promise<void> {
     const fresh: AssetInput[] = [];
     for (const ip of extractIpv4(s)) {
       if (this.capturedIps.has(ip)) continue;
+      if (!(await this.hostInScope(ip))) continue;
       this.capturedIps.add(ip);
       fresh.push({ type: "ip", ip });
     }
@@ -841,6 +1054,9 @@ export class ToolSet {
       .then((ids) => {
         if (ids.length > 0) {
           this.writes.assets += ids.length;
+          void reportAssetDiscoveries(this.d.pool, this.d.taskId, fresh).catch(() => {
+            /* discovery reporting is best-effort */
+          });
           this.d.notify?.();
         }
       })
@@ -865,8 +1081,11 @@ export class ToolSet {
       for (const a of assets) {
         if (a.url) {
           try {
-            this.endpointBase = new URL(a.url).origin;
-            return this.endpointBase;
+            const origin = new URL(a.url).origin;
+            if (await this.hostInScope(new URL(origin).hostname)) {
+              this.endpointBase = origin;
+              return this.endpointBase;
+            }
           } catch {
             /* keep looking */
           }
@@ -874,13 +1093,13 @@ export class ToolSet {
       }
       for (const a of assets) {
         const host = a.domain || a.rootDomain;
-        if (host) {
+        if (host && (await this.hostInScope(host))) {
           this.endpointBase = a.port ? `http://${host}:${a.port}` : `http://${host}`;
           return this.endpointBase;
         }
       }
       for (const a of assets) {
-        if (a.ip && a.port) {
+        if (a.ip && a.port && (await this.hostInScope(a.ip))) {
           this.endpointBase = `http://${a.ip}:${a.port}`;
           return this.endpointBase;
         }
@@ -914,6 +1133,11 @@ export class ToolSet {
     let m: RegExpExecArray | null;
     while ((m = absRe.exec(s)) !== null) {
       const u = m[0].replace(/[.,;:]+$/, "");
+      try {
+        if (!(await this.hostInScope(new URL(u).hostname))) continue;
+      } catch {
+        continue;
+      }
       if (!this.endpointBase) {
         try {
           this.endpointBase = new URL(u).origin;
@@ -938,7 +1162,9 @@ export class ToolSet {
       if (this.capturedEndpoints.has(url)) continue;
       let pathname: string;
       try {
-        pathname = new URL(url).pathname;
+        const parsed = new URL(url);
+        if (!(await this.hostInScope(parsed.hostname))) continue;
+        pathname = parsed.pathname;
       } catch {
         continue;
       }
@@ -971,9 +1197,14 @@ export class ToolSet {
       call: async (input, ctx): Promise<ToolResult> => {
         const res = await orig.call(t, input, ctx);
         try {
-          this.captureIpsFrom(res.content);
+          await this.captureIpsFrom(res.content);
         } catch {
           /* ignore */
+        }
+        try {
+          await this.captureDecoyPathsFrom(res.content);
+        } catch {
+          /* decoy capture is best-effort and must not disturb the tool result */
         }
         try {
           const base = await this.resolveEndpointBase();
@@ -984,6 +1215,106 @@ export class ToolSet {
         return res;
       },
     };
+  }
+
+  private async getRootTaskId(): Promise<number> {
+    if (this.rootTaskIdCache === null) {
+      const task = await getTask(this.d.pool, this.d.taskId);
+      this.rootTaskIdCache = task ? (task.rootTaskId ?? task.id) : this.d.taskId;
+    }
+    return this.rootTaskIdCache;
+  }
+
+  /** Persist paths advertised only through intentionally hidden links. */
+  private async captureDecoyPathsFrom(content: string): Promise<void> {
+    const paths = extractHiddenDecoyPaths(content);
+    if (paths.length === 0) return;
+    const rootId = await this.getRootTaskId();
+    for (const path of paths) {
+      await this.d.pool.query(
+        `INSERT INTO task_decoy_paths(root_task_id, path, source)
+         VALUES ($1, $2, 'hidden-link')
+         ON CONFLICT (root_task_id, path) DO NOTHING`,
+        [rootId, path],
+      );
+    }
+  }
+
+  /** Returns a known hidden-link path referenced by finding evidence, if any. */
+  private async decoyPathInEvidence(evidence: string): Promise<string | null> {
+    if (evidence.trim() === "") return null;
+    try {
+      const rootId = await this.getRootTaskId();
+      const rows = (await this.d.pool.query<{ path: string }>(
+        "SELECT path FROM task_decoy_paths WHERE root_task_id = $1",
+        [rootId],
+      )).rows;
+      return matchDecoyPathInEvidence(rows.map((r) => r.path), evidence);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A policy failure must fail closed for network-capable tools only. Graph/file
+   * reads remain usable even if a transient settings/scope query fails.
+   */
+  private async checkToolRequest(name: string, input: unknown): Promise<string | null> {
+    const policy = await this.getRequestPolicy();
+    const o = asRecord(input);
+    if (name === "Bash") return checkBashRequest(strField(o, "command"), policy);
+    if (name === "nuclei_scan") {
+      const urls = extractHttpUrls(strField(o, "target"));
+      if (urls.length === 0) return "invalid nuclei target URL";
+      if (!urls.some((u) => urlAllowed(policy, u))) return "out-of-scope nuclei target";
+      return null;
+    }
+    if (name === "iis_path_equiv_disclose" || name === "iis2bleed_probe") {
+      const urls = extractHttpUrls(strField(o, "base"));
+      if (urls.length === 0) return "invalid IIS target URL";
+      if (!urls.some((u) => urlAllowed(policy, u))) return "out-of-scope IIS target";
+      return null;
+    }
+    return null;
+  }
+
+  private withRequestGuard(t: CoreTool): CoreTool {
+    if (!["Bash", "nuclei_scan", "iis_path_equiv_disclose", "iis2bleed_probe"].includes(t.name)) {
+      return t;
+    }
+    const orig = t.call;
+    return {
+      ...t,
+      call: async (input, ctx): Promise<ToolResult> => {
+        try {
+          const reason = await this.checkToolRequest(t.name, input);
+          if (reason) return errText(`blocked by task request policy: ${reason}`);
+        } catch {
+          return errText("blocked by task request policy: policy check failed");
+        }
+        return orig.call(t, input, ctx);
+      },
+    };
+  }
+
+  private async getRequestPolicy(): Promise<RequestPolicy> {
+    if (!this.requestPolicyCache) {
+      this.requestPolicyCache = (async () => {
+        const task = await getTask(this.d.pool, this.d.taskId);
+        const rootId = task?.rootTaskId ?? task?.id ?? this.d.taskId;
+        const root = rootId === this.d.taskId ? task : await getTask(this.d.pool, rootId);
+        const scopes = await listTaskScope(this.d.pool, rootId);
+        return buildRequestPolicy(
+          {
+            name: [task?.name, root?.name].filter(Boolean).join("\n"),
+            description: [task?.description, root?.description].filter(Boolean).join("\n"),
+            goal: [task?.goal, root?.goal].filter(Boolean).join("\n"),
+          },
+          scopes,
+        );
+      })();
+    }
+    return this.requestPolicyCache;
   }
 
   workerTools(): CoreTool[] {
@@ -1000,8 +1331,17 @@ export class ToolSet {
       this.reportFinding(),
       this.insertAssetsTool(),
       this.addTaskScopeTool(),
+      this.boardReadTool(),
+      this.boardWriteTool(),
+      this.reportDiscoveryTool(),
+      // Specialised detection checks + guarded nuclei executor. The engine/rules
+      // and the model decide WHICH to invoke; nuclei_scan refuses to run without
+      // an explicit -id/-tags selection (see checks/nuclei.ts).
+      nucleiScan(),
+      iisPathEquivDisclose(),
+      iis2bleedProbe(),
       ...observations,
-    ];
+    ].map((t) => this.withRequestGuard(t));
   }
 
   goalsTools(): CoreTool[] {

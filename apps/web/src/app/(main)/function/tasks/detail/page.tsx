@@ -4,7 +4,16 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { IntelligencePanel } from "@/components/intelligence-panel";
@@ -12,6 +21,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TrafficHistory } from "@/components/traffic-history";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,6 +34,16 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -38,6 +58,7 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
@@ -45,8 +66,10 @@ import type { LLMProfile, Task } from "@/lib/types";
 import { MAX_TASK_WORKER_COUNT, parseWorkerCountInput } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
+import { BlackboardTab } from "./_tabs/blackboard-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
+import { DiscoveriesTab } from "./_tabs/discoveries-tab";
 import { FilesTab } from "./_tabs/files-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
@@ -55,10 +78,14 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { TargetsTab } from "./_tabs/targets-tab";
 
 const TABS = (ui: UITranslate) => [
   { value: "sessions", label: ui("screen.a63280253f17d4") },
   { value: "overview", label: ui("screen.a33db573055626") },
+  { value: "targets", label: ui("taskUI.targets") },
+  { value: "discoveries", label: ui("taskUI.discoveries") },
+  { value: "blackboard", label: ui("taskUI.blackboard") },
   { value: "graph", label: ui("screen.f9b10d9cd9b388") },
   { value: "broadcast", label: ui("screen.10542494b3437a") },
   { value: "findings", label: ui("screen.10493d06b90f6b") },
@@ -479,6 +506,26 @@ function TaskDetailInner() {
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
+          <Badge variant="outline" className="shrink-0">
+            {ui(
+              task.task_kind === "child"
+                ? "taskUI.childTask"
+                : task.task_kind === "pivot"
+                  ? "taskUI.pivotTask"
+                  : "taskUI.rootTask",
+            )}
+          </Badge>
+          <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
+            {ui("taskUI.levelBadge", { depth: task.task_depth ?? 1 })}
+          </span>
+          {task.parent_task_id ? (
+            <Link
+              href={`/function/tasks/detail?id=${encodeURIComponent(task.parent_task_id)}`}
+              className="text-muted-foreground hover:text-foreground hidden shrink-0 text-xs hover:underline lg:inline"
+            >
+              {ui("taskUI.parentTask")} #{task.parent_task_id}
+            </Link>
+          ) : null}
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge
@@ -515,6 +562,7 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
+          <CreateSubtaskDialog task={task} />
           <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
             {controlIcon}
             {controlLabel}
@@ -601,10 +649,19 @@ function TaskDetailInner() {
           <SessionsTab key={id} taskId={id} requestedSession={searchParams.get("session") ?? ""} />
         </TabsContent>
         <TabsContent value="traffic" className="mt-0">
-          <TrafficHistory taskId={id} />
+          <TrafficHistory taskId={id} includeDescendants={(task.task_kind ?? "root") === "root"} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="targets" className="mt-0">
+          <TargetsTab taskId={id} defaultIncludeDescendants={(task.task_kind ?? "root") === "root"} />
+        </TabsContent>
+        <TabsContent value="discoveries" className="mt-0">
+          <DiscoveriesTab taskId={id} isRoot={(task.task_kind ?? "root") === "root"} />
+        </TabsContent>
+        <TabsContent value="blackboard" className="mt-0">
+          <BlackboardTab taskId={id} isRoot={(task.task_kind ?? "root") === "root"} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />
@@ -616,7 +673,7 @@ function TaskDetailInner() {
           <IntelligencePanel scope="tasks" scopeId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} />
+          <FindingsTab taskId={id} includeDescendants={(task.task_kind ?? "root") === "root"} />
         </TabsContent>
         <TabsContent value="retests" className="mt-0">
           <RetestsTab key={id} taskId={id} />
@@ -642,6 +699,105 @@ function TaskDetailInner() {
 }
 
 // useSearchParams must sit under a Suspense boundary for static export.
+function CreateSubtaskDialog({ task }: { task: Task }) {
+  const { ui } = useUITranslation();
+  const router = useRouter();
+  const [open, setOpen] = React.useState(false);
+  const [description, setDescription] = React.useState("");
+  const [goal, setGoal] = React.useState("");
+  const [workerCount, setWorkerCount] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+
+  const create = async (): Promise<void> => {
+    if (description.trim() === "" || goal.trim() === "") {
+      toast.error(ui("taskUI.descriptionGoalRequired"));
+      return;
+    }
+    const workers = workerCount.trim() === "" ? 0 : Number(workerCount);
+    if (!Number.isInteger(workers) || workers < 0 || workers > MAX_TASK_WORKER_COUNT) {
+      toast.error(ui("taskUI.invalidWorkers", { max: MAX_TASK_WORKER_COUNT }));
+      return;
+    }
+    setSaving(true);
+    try {
+      const created = await api.createTask({
+        parentTaskId: Number(task.id),
+        description: description.trim(),
+        goal: goal.trim(),
+        workerCount: workers,
+      });
+      toast.success(ui("taskUI.subtaskCreated"));
+      setOpen(false);
+      router.push(`/function/tasks/detail?id=${encodeURIComponent(created.id)}&tab=targets`);
+    } catch (error) {
+      toast.error(ui("taskUI.subtaskCreateFailed", { message: (error as Error).message }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button size="sm" variant="outline">
+          <PlusIcon /> {ui("taskUI.createSubtask")}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{ui("taskUI.createSubtask")}</DialogTitle>
+          <DialogDescription>
+            {ui("taskUI.createSubtaskHelp", { id: task.id })}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-4 py-2">
+          <div className="grid gap-1.5">
+            <Label htmlFor="subtask-goal">{ui("taskUI.goal")}</Label>
+            <Textarea
+              id="subtask-goal"
+              value={goal}
+              onChange={(event) => setGoal(event.target.value)}
+              placeholder={ui("taskUI.subtaskGoalPlaceholder")}
+              rows={2}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="subtask-description">{ui("taskUI.description")}</Label>
+            <Textarea
+              id="subtask-description"
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              placeholder={ui("taskUI.subtaskDescriptionPlaceholder")}
+              rows={3}
+            />
+          </div>
+          <div className="grid gap-1.5 sm:w-40">
+            <Label htmlFor="subtask-workers">{ui("taskWorkers.label")}</Label>
+            <Input
+              id="subtask-workers"
+              type="number"
+              min={0}
+              max={MAX_TASK_WORKER_COUNT}
+              value={workerCount}
+              onChange={(event) => setWorkerCount(event.target.value)}
+              placeholder="0"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <DialogClose asChild>
+            <Button variant="outline">{ui("taskUI.cancel")}</Button>
+          </DialogClose>
+          <Button onClick={() => void create()} disabled={saving}>
+            {saving ? <Spinner data-icon="inline-start" /> : null}
+            {ui("taskUI.create")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export default function TaskDetailPage() {
   return (
     <React.Suspense fallback={null}>

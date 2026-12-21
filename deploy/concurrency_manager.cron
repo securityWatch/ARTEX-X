@@ -1,0 +1,13 @@
+# artex-x external batch-concurrency governor (keeps exactly N scan tasks running).
+#
+# Install:
+#   cp deploy/concurrency_manager.cron /etc/cron.d/artex-concurrency
+#   chmod 644 /etc/cron.d/artex-concurrency
+#
+# Runs every minute under flock so overlapping invocations are skipped. The DB
+# password is read by concurrency_manager.py from <DEPLOY_DIR>/.env
+# (POSTGRES_PASSWORD); keep it out of this file. Tune via env in the command line,
+# e.g. `LIMIT=10 MANAGED_MIN=41 MANAGED_MAX=74`.
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+* * * * * root flock -n /tmp/artex-concurrency.lock /usr/bin/python3 /opt/deploy/artex-x/deploy/concurrency_manager.py >> /var/log/artex-concurrency.log 2>&1

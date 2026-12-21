@@ -13,6 +13,7 @@ import {
 import {
   addConstraint,
   deleteConstraint,
+  listEffectiveConstraints,
   listConstraints,
   updateConstraint,
   type Constraint,
@@ -72,7 +73,16 @@ function goalDTO(n: Node): Record<string, unknown> {
 }
 
 function constraintDTO(c: Constraint): Record<string, unknown> {
-  return { id: String(c.id), kind: c.kind, text: c.text, origin: c.origin ?? "", ts: c.createdAt.toISOString() };
+  const effective = c as Constraint & { taskId?: number; depth?: number };
+  return {
+    id: String(c.id),
+    kind: c.kind,
+    text: c.text,
+    origin: c.origin ?? "",
+    ts: c.createdAt.toISOString(),
+    task_id: effective.taskId === undefined ? undefined : String(effective.taskId),
+    inherited: (effective.depth ?? 0) > 0,
+  };
 }
 
 export function taskScopeGoalsRoutes(app: FastifyInstance, deps: TaskScopeGoalsDeps): void {
@@ -184,7 +194,7 @@ export function taskScopeGoalsRoutes(app: FastifyInstance, deps: TaskScopeGoalsD
     if (id === null) return writeErr(reply, 400, "invalid id");
     const t = await getTask(pool, id);
     if (!t) return writeErr(reply, 404, "task not found");
-    const rows = await listConstraints(pool, t.explorationId);
+    const rows = await listEffectiveConstraints(pool, t.explorationId);
     return writeJSON(reply, 200, { constraints: rows.map(constraintDTO) });
   });
 
@@ -219,6 +229,9 @@ export function taskScopeGoalsRoutes(app: FastifyInstance, deps: TaskScopeGoalsD
     const text = String(b.text ?? "").trim();
     if (kind !== "allow" && kind !== "deny") return writeErr(reply, 400, "bad kind");
     if (text === "") return writeErr(reply, 400, "constraint text required");
+    const own = await listConstraints(pool, t.explorationId);
+    if (!own.some((row) => row.id === cid))
+      return writeErr(reply, 403, "继承的约束只能由上级任务修改");
     await updateConstraint(pool, cid, kind, text);
     const rows = await listConstraints(pool, t.explorationId);
     const c = rows.find((r) => r.id === cid);
@@ -230,6 +243,11 @@ export function taskScopeGoalsRoutes(app: FastifyInstance, deps: TaskScopeGoalsD
     const id = idParam(req);
     const cid = pathId((req.params as { cid?: string }).cid);
     if (id === null || cid === null) return writeErr(reply, 400, "bad constraint id");
+    const t = await getTask(pool, id);
+    if (!t) return writeErr(reply, 404, "task not found");
+    const own = await listConstraints(pool, t.explorationId);
+    if (!own.some((row) => row.id === cid))
+      return writeErr(reply, 403, "继承的约束只能由上级任务删除");
     await deleteConstraint(pool, cid);
     return writeJSON(reply, 200, { ok: true });
   });

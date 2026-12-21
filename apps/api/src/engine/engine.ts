@@ -14,6 +14,8 @@ import { Worker, workerSessionId, type ExecuteResult } from "../agent/worker.js"
 import { decomposeGoals, fallbackGoal } from "../agent/goals.js";
 import { computeCoverage, seedCoverageIntents, seedChainIntents } from "../agent/coverage.js";
 import { resolveLlmCandidates, type ResolvedLlm } from "./taskLlm.js";
+import { processLocalDiscoveries, processPendingDiscoveries } from "../db/discovery.js";
+import { hasActiveChildTasks, hasChildTasks } from "../db/tasks.js";
 
 // Engine — one task's autonomous loop (ported from server/engine*.go). Wires the
 // dual-graph building blocks into an event-driven cycle: ensure goals (round 0) →
@@ -34,6 +36,8 @@ export interface EngineDeps {
   broadcaster: Broadcaster;
   /** Supplied to workers: extra Bash env routing egress through the record proxy. */
   proxyEnv?: () => Record<string, string>;
+  /** Starts a newly dispatched child/pivot task (Manager.start). */
+  startTask?: (id: number) => Promise<boolean>;
 }
 
 // The reference engine runs ONE planner loop + N persistent worker loops,
@@ -248,6 +252,19 @@ export class Engine {
       return;
     }
 
+    // The planner loop checks maxRunMs only between rounds. A long planner/tool
+    // call must not keep a timed-out task alive indefinitely: this watchdog aborts
+    // the same signal the agents/tools already honor and writes the terminal state
+    // immediately. The loop's own timeout check remains as a second safety net.
+    const timeoutTimer = this.maxRunMs > 0
+      ? setTimeout(() => {
+          if (this.aborted) return;
+          this.abort.abort();
+          void setStatus(this.d.pool, this.d.task.id, "timeout", "运行时长达到上限，自动停止").catch(() => {});
+        }, this.maxRunMs)
+      : null;
+    timeoutTimer?.unref?.();
+
     try {
       await markRunning(this.d.pool, this.d.task.id);
       await setStatus(this.d.pool, this.d.task.id, "running");
@@ -284,6 +301,8 @@ export class Engine {
     } catch (err) {
       this.abort.abort();
       await this.finish("failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
     }
   }
 
@@ -302,6 +321,16 @@ export class Engine {
       }
       if (this.aborted) return this.stopping ? "stopped" : "done";
 
+      // A root task with children is an orchestrator: the configured scan budget
+      // belongs to the child tasks, so lift the root cap as soon as any child exists.
+      if (this.d.task.parentTaskId === null && this.maxRunMs > 0) {
+        try {
+          if (await hasChildTasks(this.d.pool, this.d.task.id)) this.maxRunMs = 0;
+        } catch {
+          /* keep the current budget on a transient DB error */
+        }
+      }
+
       // Hard wall-clock safety budget: even with the coverage gate keeping the task
       // alive, never run past the cap (0 = unbounded).
       if (this.maxRunMs > 0 && Date.now() - this.startedAt >= this.maxRunMs) {
@@ -310,6 +339,17 @@ export class Engine {
       }
 
       const triggers = this.triggers.splice(0);
+      // Dispatch is a deterministic step, not an LLM decision: public discoveries
+      // go up to the root queue; child-local internal discoveries become pivots.
+      try {
+        if (this.d.task.taskKind === "root") {
+          const started = await processPendingDiscoveries(this.d.pool, this.d.task, this.d.startTask);
+          if (started > 0) this.notify();
+        }
+        await processLocalDiscoveries(this.d.pool, this.d.task, this.d.startTask);
+      } catch {
+        /* dispatch is best-effort; the next round retries */
+      }
       const plan = await this.runPlanner(triggers);
       if (this.aborted) return this.stopping ? "stopped" : "done";
       // Every LLM profile failed with a billing/quota block (the key is out of
@@ -332,7 +372,9 @@ export class Engine {
       // coverage gate passes — otherwise we deterministically seed intents for the
       // untested endpoints so the full discovered module manifest is driven to the end
       // (this is what prevents the "self-declare done in ~5 minutes" early stop).
-      const wantsStop = plan?.met === true || (!openGoal && !active);
+      const activeChildren =
+        this.d.task.parentTaskId === null ? await hasActiveChildTasks(this.d.pool, this.d.task.id) : false;
+      const wantsStop = !activeChildren && (plan?.met === true || (!openGoal && !active));
       if (wantsStop) {
         const gate = await this.runCoverageGate();
         if (!gate.satisfied) {
@@ -355,7 +397,7 @@ export class Engine {
         const gate = await this.runCoverageGate();
         if (gate.satisfied && gate.seeded === 0) {
           idle += 1;
-          if (idle >= IDLE_LIMIT) {
+          if (idle >= IDLE_LIMIT && !activeChildren) {
             await this.finish("done", "长期无新方向");
             return "done";
           }
@@ -371,11 +413,28 @@ export class Engine {
   }
 
   /**
-   * Resolves the hard wall-clock budget in ms (0 = unbounded). Env
-   * ARTEX_X_TASK_MAX_SECONDS wins, then the `task_max_seconds` setting, then the
-   * built-in default.
+   * Resolves the remaining hard wall-clock budget in ms (0 = unbounded). An
+   * explicit task timeout wins, then env ARTEX_X_TASK_MAX_SECONDS, then the
+   * `task_max_seconds` setting, then the built-in default. Persisted active run
+   * time is deducted so a restart does not grant a fresh budget.
    */
   private async resolveBudgetMs(): Promise<number> {
+    // A root with children is only an orchestrator; its children carry the scan
+    // budget. Without children the root still obeys the normal total cap.
+    if (this.d.task.parentTaskId === null && (await hasChildTasks(this.d.pool, this.d.task.id))) {
+      return 0;
+    }
+    let total = DEFAULT_TASK_MAX_MS;
+    if (this.d.task.timeoutSeconds > 0) total = this.d.task.timeoutSeconds * 1000;
+    else total = await this.configuredBudgetMs();
+    if (total <= 0) return 0; // configured as unbounded
+    // A restarted task keeps its persisted active-run seconds; do not hand it a
+    // fresh wall-clock budget just because the process restarted.
+    const usedMs = Math.max(0, (this.d.task.activeRunSeconds ?? 0) * 1000);
+    return Math.max(1, total - usedMs);
+  }
+
+  private async configuredBudgetMs(): Promise<number> {
     const env = process.env.ARTEX_X_TASK_MAX_SECONDS;
     if (env !== undefined && env.trim() !== "") {
       const n = Number.parseInt(env, 10);

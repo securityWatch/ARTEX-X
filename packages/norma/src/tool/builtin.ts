@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { CoreTool, ToolContext, ToolResult } from "./types.js";
 
 // Built-in filesystem + shell tools, ported from norma/tool (files.go, ls.go,
@@ -13,8 +13,59 @@ const DEFAULT_READ_LIMIT = 2000;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
 
+/**
+ * Worker egress/command guard for the multi-tenant deployment. By default the
+ * shell must not be able to reach the orchestrator host, sibling Docker networks,
+ * the control-plane database, or open a public reverse tunnel. Set
+ * ARTEX_X_WORKER_ALLOW_PRIVATE=1 for an explicitly authorized internal test.
+ */
+function isBlockedWorkerCommand(command: string): string | null {
+  if (process.env.ARTEX_X_WORKER_ALLOW_PRIVATE === "1") return null;
+  const privateTarget =
+    /\b(?:10\.\d{1,3}|127\.\d{1,3}|192\.168\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3})\.\d{1,3}\b/;
+  if (privateTarget.test(command)) return "private-network target blocked by worker guard";
+  if (/\b(?:pinggy\.io|ngrok|cloudflared|localtunnel|socat|chisel|frpc?)\b/i.test(command))
+    return "reverse tunnel / tunneling client blocked by worker guard";
+  if (/\bssh\b[^\n]*\s-R\b/i.test(command)) return "reverse SSH tunnel blocked by worker guard";
+  if (/\b(?:deploy-postgres|postgres|ARTEX_X_PG_DSN|ARTEX_PG_DSN|POSTGRES_PASSWORD|PGPASSWORD)\b/i.test(command))
+    return "control-plane database reference blocked by worker guard";
+  if (/\/app\/(?:keys|data\/traffic|data\/evidence|data\/archives)\b/i.test(command))
+    return "control-plane filesystem path blocked by worker guard";
+  if (/\/proc\/1\/environ\b/i.test(command)) return "API process environment blocked by worker guard";
+  return null;
+}
+
 function resolvePath(ctx: ToolContext, p: string): string {
-  return isAbsolute(p) ? p : join(ctx.workingDir ?? process.cwd(), p);
+  const resolved = resolve(isAbsolute(p) ? p : join(ctx.workingDir ?? process.cwd(), p));
+  if (ctx.allowedRoots && ctx.allowedRoots.length > 0) {
+    const allowed = ctx.allowedRoots.some((root) => {
+      const r = resolve(root);
+      return resolved === r || resolved.startsWith(r + sep);
+    });
+    if (!allowed) throw new Error(`path outside worker workspace: ${p}`);
+  }
+  return resolved;
+}
+
+/** Do not leak control-plane credentials or the API process environment to a
+ *  shell command. Proxy/TLS settings supplied by the traffic manager are kept. */
+function safeShellEnv(ctx: ToolContext): Record<string, string | undefined> {
+  const secretKey =
+    /(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|DSN|DATABASE_URL|PRIVATE_KEY|ACCESS_KEY|SECRET_KEY|CREDENTIAL)(_|$)/i;
+  const deniedPrefix = /^(ARTEX_X_LLM_|ARTEX_LLM_|OPENAI_|POSTGRES_|PGPASSWORD|PGUSER|PGHOST|PGDATABASE|AWS_|AZURE_|GOOGLE_|GCP_)/i;
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (secretKey.test(key) || deniedPrefix.test(key)) continue;
+    out[key] = value;
+  }
+  out.HOME = "/tmp";
+  out.PWD = ctx.workingDir ?? process.cwd();
+  for (const [key, value] of Object.entries(ctx.env ?? {})) {
+    if (secretKey.test(key)) continue;
+    out[key] = value;
+  }
+  return out;
 }
 
 function err(content: string): ToolResult {
@@ -446,10 +497,19 @@ export function BashTool(): CoreTool {
 
 function runBash(command: string, timeout: number, ctx: ToolContext): Promise<ToolResult> {
   return new Promise((resolve) => {
+    const blocked = isBlockedWorkerCommand(command);
+    if (blocked) {
+      resolve(err(`blocked: ${blocked}`));
+      return;
+    }
+    const runAsRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    const uid = runAsRoot && Number.isInteger(ctx.workerUid) && (ctx.workerUid ?? 0) > 0 ? ctx.workerUid : undefined;
+    const gid = runAsRoot && Number.isInteger(ctx.workerGid) && (ctx.workerGid ?? 0) > 0 ? ctx.workerGid : undefined;
     const child = spawn(command, {
       shell: true,
       cwd: ctx.workingDir ?? process.cwd(),
-      env: ctx.env ? { ...process.env, ...ctx.env } : process.env,
+      env: safeShellEnv(ctx),
+      ...(uid !== undefined ? { uid, gid } : {}),
     });
     let stdout = "";
     let stderr = "";

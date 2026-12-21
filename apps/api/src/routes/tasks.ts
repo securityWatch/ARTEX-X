@@ -1,6 +1,13 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Db } from "../db/pool.js";
-import { createTaskWithExploration, getTask, listTasks, taskFacets, type Task } from "../db/tasks.js";
+import {
+  createTaskWithExploration,
+  getTask,
+  inheritTaskContext,
+  listTasks,
+  taskFacets,
+  type Task,
+} from "../db/tasks.js";
 import { tokenResultTotal, tokenTotalsAll } from "../db/exploration.js";
 import { getTemplate } from "../db/templates.js";
 import { taskDTO } from "../dto/task.js";
@@ -46,25 +53,50 @@ export function taskRoutes(app: FastifyInstance, deps: TaskRoutesDeps): void {
     const description = str(body.description) || tpl?.description || "";
     const goal = str(body.goal) || tpl?.goal || "";
     if (!goal) return writeErr(reply, 400, "goal required");
+    // Optional parent makes this task a child (or a pivot when the parent is
+    // already a child). root_task_id is the stable anchor used by the tree view
+    // and by descendant-scoped finding/traffic queries.
+    const parentTaskId = num(body.parent_task_id) ?? num(body.parentTaskId);
+    const parent = parentTaskId ? await getTask(pool, parentTaskId) : null;
+    if (parentTaskId && !parent) return writeErr(reply, 404, "parent task not found");
+    if (parent && (parent.taskDepth ?? 1) >= 3) return writeErr(reply, 400, "任务层级最多 3 层");
+    const rootTaskId = parent ? (parent.rootTaskId ?? parent.id) : null;
+    const taskKind = parent ? (parent.taskKind === "root" ? "child" : "pivot") : "root";
+    const taskDepth = parent ? (parent.taskDepth ?? 1) + 1 : 1;
     const task = await createTaskWithExploration(pool, {
       name: str(body.name) || tpl?.name || "",
       description: description || goal,
       goal,
-      workerCount: num(body.worker_count) ?? num(body.workerCount) ?? tpl?.workerCount ?? 0,
+      workerCount: num(body.worker_count) ?? num(body.workerCount) ?? parent?.workerCount ?? tpl?.workerCount ?? 0,
       timeoutSeconds: num(body.timeout_seconds) ?? num(body.timeoutSeconds) ?? 0,
-      llmProfileId: num(body.llm_profile_id) ?? num(body.llmProfileId) ?? null,
-      coverageEnabled: body.coverage_enabled === undefined ? true : !!body.coverage_enabled,
+      llmProfileId: num(body.llm_profile_id) ?? num(body.llmProfileId) ?? parent?.llmProfileId ?? null,
+      coverageEnabled:
+        body.coverage_enabled === undefined ? (parent?.coverageEnabled ?? true) : !!body.coverage_enabled,
       planHeartbeatSeconds: num(body.plan_heartbeat_seconds) ?? undefined,
-      shareGlobalAssets: !!(body.share_global_assets ?? body.shareGlobalAssets),
+      shareGlobalAssets: !!(body.share_global_assets ?? body.shareGlobalAssets ?? parent?.shareGlobalAssets),
       remark: str(body.remark) || tpl?.remark || "",
-      categoryId: num(body.category_id) ?? num(body.categoryId) ?? tpl?.categoryId ?? null,
+      categoryId: num(body.category_id) ?? num(body.categoryId) ?? parent?.categoryId ?? tpl?.categoryId ?? null,
+      parentTaskId: parent ? parent.id : null,
+      rootTaskId,
+      taskKind,
+      taskDepth,
     });
+    if (parent) await inheritTaskContext(pool, task.id, parent.id);
     // Kick off the engine immediately so a freshly created task actually starts
     // running — the console has no separate "start" affordance for created tasks.
     // Queued tasks stay queued (governed by the concurrency loop); skip if running.
     if (!task.queued && !manager.isRunning(task.id)) {
       void manager.start(task.id).catch(() => {});
     }
+    (req as FastifyRequest & { auditTaskId?: number; auditDetail?: Record<string, unknown> }).auditTaskId = task.id;
+    (req as FastifyRequest & { auditDetail?: Record<string, unknown> }).auditDetail = {
+      parent_task_id: task.parentTaskId,
+      root_task_id: task.rootTaskId,
+      task_kind: task.taskKind,
+      task_depth: task.taskDepth,
+      worker_count: task.workerCount,
+      name: task.name,
+    };
     // Reference createTask writes the bare TaskDTO with 201 (not a {task:...} wrapper).
     return writeJSON(reply, 201, taskDTO(task));
   });
