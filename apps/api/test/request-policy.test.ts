@@ -5,6 +5,7 @@ import {
   extractHiddenDecoyPaths,
   extendPolicyWithEgress,
   looksLikeDecoyFinding,
+  looksLikeStrongDecoyEvidence,
   matchDecoyPathInEvidence,
   urlAllowed,
   writeAllowed,
@@ -119,6 +120,14 @@ describe("task request policy", () => {
       summary: "real command output",
       evidence: "uid=1000(www-data) gid=1000(www-data) groups=1000(www-data)",
     })).toBe(false);
+    const labelled = {
+      name: "未授权访问 /?url=file:///etc/passwd（返回诱饵片段）",
+      summary: "命中 15 字节诱饵片段 root:</pre>/bin",
+      evidence: "GET /?url=file:///etc/passwd -> 200 root:</pre>/bin",
+    };
+    expect(looksLikeDecoyFinding(labelled)).toBe(true);
+    expect(looksLikeStrongDecoyEvidence(labelled.evidence)).toBe(false);
+    expect(looksLikeStrongDecoyEvidence("uid=1000(www-data) gid=1000(www-data) groups=1000(www-data),27(sudo)")).toBe(true);
   });
 
   it("associates findings with hidden display:none decoy links", () => {
@@ -159,6 +168,7 @@ describe("task request policy", () => {
     expect(urlAllowed(active, new URL("http://139.224.53.106:8087/index.php"))).toBe(true);
     expect(checkBashRequest("nmap -p- 139.224.53.106", active)).toBeNull();
     expect(checkBashRequest("curl -sS -X POST http://139.224.53.106:8091/login -d 'u=a&p=b'", active)).toBeNull();
+    expect(checkBashRequest("curl -sS -X POST 'http://$host:$port/login' -d 'u=a&p=b'", active)).toBeNull();
     expect(checkBashRequest("curl -sS -X POST http://139.224.53.107:8091/login -d 'u=a'", active)).toContain("out-of-scope");
     expect(checkBashRequest("curl -sS -L http://139.224.53.106:8087/index.php", active)).toBeNull();
     const honeypotTask = buildRequestPolicy(

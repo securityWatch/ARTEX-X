@@ -24,6 +24,7 @@ import {
   extendPolicyWithEgress,
   looksLikeDecoyFinding,
   looksLikeHoneypotShellEvidence,
+  looksLikeStrongDecoyEvidence,
   matchDecoyPathInEvidence,
   urlAllowed,
   type RequestPolicy,
@@ -814,13 +815,14 @@ export class ToolSet {
         }
         if (looksLikeDecoyFinding({ name, summary, evidence })) {
           await this.quarantineEvidenceRoute(evidence, "finding evidence matched a high-confidence honeypot signature");
-          await flagHoneypotRoot(this.d.pool, rootId, "decoy finding rejected by honeypot evidence detector");
+          if (looksLikeStrongDecoyEvidence(evidence)) {
+            await flagHoneypotRoot(this.d.pool, rootId, "strong decoy evidence rejected by honeypot detector");
+          }
           return errText("疑似蜜罐/诱饵证据，不能作为 confirmed finding；请用 record_fact 记录为 observation，并在 summary 标注“疑似诱饵/不可信”。");
         }
         const decoyPath = await this.decoyPathInEvidence(evidence);
         if (decoyPath) {
           await this.quarantineEvidenceRoute(evidence, `finding evidence referenced hidden decoy path ${decoyPath}`);
-          await flagHoneypotRoot(this.d.pool, rootId, `finding evidence references hidden decoy path ${decoyPath}`);
           return errText(`证据引用了隐藏诱饵路径 ${decoyPath}，不能作为 confirmed finding；请用 record_fact 记录为 observation。`);
         }
         const payload: Record<string, unknown> = {
@@ -1748,7 +1750,6 @@ export class ToolSet {
         [rootId, path],
       );
     }
-    await flagHoneypotRoot(this.d.pool, rootId, `hidden decoy link(s): ${paths.slice(0, 5).join(", ")}`);
   }
 
   /** Returns a known hidden-link path referenced by finding evidence, if any. */

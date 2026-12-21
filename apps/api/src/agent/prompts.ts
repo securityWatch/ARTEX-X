@@ -361,7 +361,7 @@ export function workerSystem(runDir: string, opsec: boolean): string {
   const body = renderSystem("worker", WORKER_DEFAULT_TMPL, { ProxyAddr: "", DataDir: runDir, Now: nowStr() }, opsec);
   return (
     body + systematicExploitBlock() + workerBreadthBlock() + workerArtifactSpec(runDir) +
-    "\n\n【证据绑定与负结论作用域】报告 HTTP 漏洞时，先用 traffic_search/traffic_get 找到真实录制响应，再把 support 该结论的流量 ID 放入 report_finding.traffic_ids 并给出 proof_quote；只有 quote 在录制响应中逐字匹配（服务端先解 gzip/deflate/br）才会标 verified/poe_level 3。只有 evidence 的自述最多是 quote_matched。否定结论必须 record_fact(outcome=\"negative\", scope={host,route,method,principal,mode})，没有 scope 会被存为 inconclusive；不要把一次未命中泛化成全站不存在。" +
+    "\n\n【证据绑定与负结论作用域】报告 HTTP 漏洞时，如果手边已有核实过的录制流量，可把流量 ID 放入 report_finding.traffic_ids 并给出 proof_quote；只有 quote 在录制响应中逐字匹配（服务端先解 gzip/deflate/br）才会标 verified/poe_level 3。不要为了补流量证据额外花多轮 traffic_search/traffic_get 或重新探测——没有绑定流量时仍然直接 report_finding，最多是 quote_matched，不要卡在补证据上。否定结论必须 record_fact(outcome=\"negative\", scope={host,route,method,principal,mode})，没有 scope 会被存为 inconclusive；不要把一次未命中泛化成全站不存在。" +
     REQUEST_BOUNDARY
   );
 }

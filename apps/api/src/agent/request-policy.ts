@@ -305,7 +305,15 @@ export function checkBashRequest(command: string, policy: RequestPolicy): string
   const method = writeMethodInCommand(command);
   if (method) {
     if (!SAFE_METHODS.has(method)) {
-      if (urls.length === 0) return `blocked: write method ${method} requires an explicit allowed URL`;
+      if (urls.length === 0) {
+        // For an explicitly authorized full-port pentest the worker may build
+        // the URL in a shell variable (e.g. curl -X POST "$url" -d ...).
+        // Scope still bounds literal IPs via the check below; this only stops
+        // the blank-URL bypass from blocking legitimate in-scope testing.
+        if (!(policy.authorizedActiveTesting && policy.fullPortScope)) {
+          return `blocked: write method ${method} requires an explicit allowed URL`;
+        }
+      }
       for (const u of urls) {
         if (!writeAllowed(policy, method, u)) return `blocked: write method ${method} to ${u.origin}${u.pathname} is not allowed`;
       }
@@ -394,7 +402,13 @@ export function looksLikeHoneypotShellEvidence(evidence: string): boolean {
 export function looksLikeDecoyFinding(input: { name?: string; summary?: string; evidence?: string }): boolean {
   const label = `${input.name ?? ""}\n${input.summary ?? ""}`;
   if (/(?:疑似蜜罐|蜜罐诱饵|canary|honeypot|decoy|诱饵)/i.test(label)) return true;
-  const evidence = input.evidence ?? "";
+  return looksLikeStrongDecoyEvidence(input.evidence ?? "");
+}
+
+/** Only pattern-based evidence (never a model's descriptive label) may justify
+ *  flagging an entire task tree. A real finding can legitimately say “诱饵片段”
+ *  when documenting a target's bait content; that must not poison the tree. */
+export function looksLikeStrongDecoyEvidence(evidence: string): boolean {
   if (/(?:audit[._-]?marker|\bcanary\b|Bk2026!)/i.test(evidence)) return true;
   if (looksLikeHoneypotShellEvidence(evidence)) return true;
   const hidden = /display\s*:\s*none|aria-hidden\s*=\s*["']?true/i.test(evidence);
