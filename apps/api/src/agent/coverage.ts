@@ -139,12 +139,21 @@ export async function seedPortCoverageIntents(
 ): Promise<number> {
   const services = await listAssets(pool, { taskId, type: "service", limit: 5000 }).catch(() => [] as Asset[]);
   if (services.length === 0) return 0;
+  // insert_assets notifies the planner, then asynchronously reports discoveries.
+  // Give discovery dispatch a short grace period so a service that is about to
+  // become a normal child task isn't double-seeded during that race. Missing
+  // ports are still repaired after 60s (or at the final stop gate).
+  const mature = services.filter((s) => {
+    const seen = s.lastSeen instanceof Date ? s.lastSeen.getTime() : 0;
+    return seen === 0 || Date.now() - seen >= 60_000;
+  });
+  if (mature.length === 0) return 0;
   const tasks = await query<{ name: string }>(
     pool,
     `SELECT name FROM tasks WHERE root_task_id = $1 AND id <> $1`,
     [taskId],
   ).catch(() => [] as { name: string }[]);
-  const cov = computePortCoverage(services, tasks);
+  const cov = computePortCoverage(mature, tasks);
   if (cov.uncovered.length === 0) return 0;
   const seenRows = await query<{ key: string }>(
     pool,
