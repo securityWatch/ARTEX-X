@@ -2,6 +2,7 @@ import type { Pool } from "pg";
 import type { ExplorationStore } from "../db/exploration.js";
 import { listAssets, type Asset } from "../db/assets.js";
 import { exec, query, toNum } from "../db/query.js";
+import { listTaskScope } from "../db/scope.js";
 import { VULN_CLASS_MATRIX } from "./prompts.js";
 
 // Discovery-coverage accounting + deterministic frontier feeding.
@@ -118,6 +119,7 @@ function isHttpCandidate(s: PortServiceLike): boolean {
 export function computePortCoverage(
   services: readonly PortServiceLike[],
   tasks: readonly { name: string; description?: string | null }[],
+  fallbackHosts: readonly string[] = [],
 ): PortCoverage {
   const taskTargets = new Set<string>();
   const portOnlyTargets = new Set<number>();
@@ -128,10 +130,14 @@ export function computePortCoverage(
   }
 
   const found = new Map<string, PortCoverageSpot>();
+  const fallbackHost = fallbackHosts.length === 1 ? (fallbackHosts[0] ?? "").trim().toLowerCase() : "";
   for (const s of services) {
     if (!isHttpCandidate(s)) continue;
     const fromUrl = parseTargetUrl(s.url);
-    const host = (fromUrl?.host ?? s.ip ?? s.domain ?? "").trim().toLowerCase();
+    // Some workers register unknown-tcp services with only a port (no url, no
+    // ip/domain). With a single-host task scope the host is unambiguous; using
+    // it here is what makes the port gate work for a fresh task's assets.
+    const host = (fromUrl?.host ?? s.ip ?? s.domain ?? fallbackHost).trim().toLowerCase();
     const port = Number(s.port ?? 0) > 0 ? Number(s.port) : fromUrl?.port ?? 0;
     if (!host || !port) continue;
     const key = `${host}:${port}`;
@@ -185,7 +191,21 @@ export async function seedPortCoverageIntents(
     `SELECT name, description FROM tasks WHERE root_task_id = $1 AND id <> $1`,
     [taskId],
   ).catch(() => [] as { name: string; description?: string | null }[]);
-  const cov = computePortCoverage(mature, tasks);
+  const scopes = await listTaskScope(pool, taskId).catch(() => []);
+  const fallbackHosts = new Set<string>();
+  for (const sc of scopes) {
+    if (sc.kind === "ip") {
+      const host = ((sc.value ?? sc.net ?? "").split("/")[0] ?? "").trim().toLowerCase();
+      if (host) fallbackHosts.add(host);
+    } else if (sc.kind === "cidr") {
+      const raw = (sc.net ?? sc.value ?? "").trim();
+      if (raw.endsWith("/32")) fallbackHosts.add(raw.slice(0, -3).toLowerCase());
+    } else if (sc.kind === "subdomain" || sc.kind === "root_domain") {
+      const host = (sc.domain ?? sc.value ?? "").trim().toLowerCase();
+      if (host) fallbackHosts.add(host);
+    }
+  }
+  const cov = computePortCoverage(mature, tasks, [...fallbackHosts]);
   if (cov.uncovered.length === 0) return 0;
   const seenRows = await query<{ key: string }>(
     pool,
