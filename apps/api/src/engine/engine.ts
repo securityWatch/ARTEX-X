@@ -13,8 +13,16 @@ import { Planner } from "../agent/planner.js";
 import { Worker, workerSessionId, type ExecuteResult } from "../agent/worker.js";
 import type { EvidenceStore } from "../subsystems/evidence/store.js";
 import { decomposeGoals, fallbackGoal } from "../agent/goals.js";
-import { computeCoverage, seedCoverageIntents, seedChainIntents } from "../agent/coverage.js";
+import {
+  computeCoverage,
+  seedCoverageIntents,
+  seedChainIntents,
+  seedPortCoverageIntents,
+  goalTextRequestsFindings,
+} from "../agent/coverage.js";
 import { computeTaskFrontierSpots, seedExtraFrontierSpots } from "../agent/frontier.js";
+import { countFindings } from "../db/findings.js";
+import { exec } from "../db/query.js";
 import { resolveLlmCandidates, type ResolvedLlm } from "./taskLlm.js";
 import { processLocalDiscoveries, processPendingDiscoveries } from "../db/discovery.js";
 import { hasActiveChildTasks, hasChildTasks } from "../db/tasks.js";
@@ -83,6 +91,8 @@ const MODEL_ERROR_RETRIES = 2;
  * at once; the gate re-runs on the next round and seeds the next batch.
  */
 const COVERAGE_SEED_BATCH = 24;
+/** Bounded number of uncovered open-port intents seeded per root planning round. */
+const PORT_COVERAGE_SEED_BATCH = 8;
 /**
  * Hard wall-clock safety budget. The coverage gate intentionally refuses to let the
  * task self-declare "done" while discovered endpoints are still untested, so a
@@ -368,6 +378,19 @@ export class Engine {
       } catch {
         /* dispatch is best-effort; the next round retries */
       }
+      // The endpoint ledger cannot see an open port whose service asset has no
+      // URL (e.g. unknown-tcp). Run the deterministic port gate on every root
+      // planning round so a port the planner forgot is repaired before timeout,
+      // not only at the final stop decision.
+      let portGateSeeded = 0;
+      if (this.d.task.parentTaskId === null) {
+        try {
+          const portGate = await this.runPortCoverageGate();
+          portGateSeeded = portGate.seeded;
+        } catch {
+          /* gate is best-effort and must not break planning */
+        }
+      }
       const plan = await this.runPlanner(triggers);
       if (this.aborted) return this.stopping ? "stopped" : "done";
       // Every LLM profile failed with a billing/quota block (the key is out of
@@ -383,7 +406,7 @@ export class Engine {
 
       const openGoal = await this.store.hasOpenGoal();
       const active = await this.store.hasActiveIntent();
-      const added = plan?.writes.intents ?? 0;
+      const added = (plan?.writes.intents ?? 0) + portGateSeeded;
 
       // A stop is *proposed* when the planner says every goal is met, or when no goal
       // is open and nothing is in flight. But we only actually stop after the measured
@@ -494,7 +517,7 @@ export class Engine {
       return { satisfied: true, seeded: 0 };
     }
     const testable = cov.untested.filter((e) => e.url !== "");
-    if (cov.endpoints_total === 0 || testable.length === 0) return this.runExtraFrontierGate();
+    if (cov.endpoints_total === 0 || testable.length === 0) return this.runTailCoverageGates();
     let seeded = 0;
     try {
       seeded = await seedCoverageIntents(this.d.pool, this.store, this.d.task.id, COVERAGE_SEED_BATCH);
@@ -507,7 +530,85 @@ export class Engine {
     }
     // Untested endpoints remain but none could be seeded (all already in flight or not
     // addressable) — don't spin waiting on them.
-    return this.runExtraFrontierGate();
+    return this.runTailCoverageGates();
+  }
+
+  /** Run all bounded completeness gates after endpoint coverage is satisfied. */
+  private async runTailCoverageGates(): Promise<{ satisfied: boolean; seeded: number }> {
+    const extra = await this.runExtraFrontierGate();
+    if (!extra.satisfied) return extra;
+    const port = await this.runPortCoverageGate();
+    if (!port.satisfied) return port;
+    return this.runZeroFindingGoalGuard();
+  }
+
+  /**
+   * Every open service port needs a child/pivot task or a deterministic repair
+   * intent. This is separate from endpoint coverage because nmap can register
+   * `service` assets with a port but no URL; those used to leave the port
+   * untested forever after one curl timeout. At-most-once via task_frontier_spots.
+   */
+  private async runPortCoverageGate(): Promise<{ satisfied: boolean; seeded: number }> {
+    if (!this.coverageEnabled || this.d.task.parentTaskId !== null) return { satisfied: true, seeded: 0 };
+    try {
+      const seeded = await seedPortCoverageIntents(
+        this.d.pool,
+        this.store,
+        this.d.task.id,
+        PORT_COVERAGE_SEED_BATCH,
+      );
+      if (seeded > 0) {
+        this.notify();
+        return { satisfied: false, seeded };
+      }
+      return { satisfied: true, seeded: 0 };
+    } catch {
+      return { satisfied: true, seeded: 0 };
+    }
+  }
+
+  /**
+   * A goal asking for reproducible findings must not be declared done with zero
+   * findings. Add one deterministic second-look intent when the normal coverage
+   * ledger is already exhausted. At-most-once, so a truly clean target cannot
+   * loop; after the extra verification the planner can conclude normally.
+   */
+  private async runZeroFindingGoalGuard(): Promise<{ satisfied: boolean; seeded: number }> {
+    if (!this.coverageEnabled) return { satisfied: true, seeded: 0 };
+    try {
+      if ((await countFindings(this.d.pool, this.d.task.id)) > 0) return { satisfied: true, seeded: 0 };
+      const goals = await this.store.listByKind("goal", 500);
+      const expectsFindings = goals.some((g) => goalTextRequestsFindings(String(g.payload?.text ?? "")));
+      if (!expectsFindings) return { satisfied: true, seeded: 0 };
+      const inserted = await exec(
+        this.d.pool,
+        `INSERT INTO task_frontier_spots(root_task_id, key, kind, host, route, missing_vector, priority, prompted_at)
+         VALUES ($1,'zero_finding_goal_verification','zero_finding_goal','','','goal asks for findings but the task has zero findings; independently verify before done',65,now())
+         ON CONFLICT (root_task_id, key) DO NOTHING`,
+        [this.d.task.id],
+      );
+      if (!inserted) return { satisfied: true, seeded: 0 };
+      try {
+        await this.store.addIntent(
+          {
+            summary:
+              "【零检出复核门禁】本任务的目标要求产出可复现发现，但当前 findings=0。" +
+              "请独立复核尚未验证的高风险接口/参数（优先 POST、认证后接口、文件读取与业务逻辑），不要只看首页 200/404。" +
+              "只有覆盖完并给出明确 negative/scoped 证据后，才能在下一轮 prove_goal 标记完成。",
+            zero_finding_guard: true,
+          },
+          4,
+          [],
+          "system",
+        );
+        this.notify();
+        return { satisfied: false, seeded: 1 };
+      } catch {
+        return { satisfied: true, seeded: 0 };
+      }
+    } catch {
+      return { satisfied: true, seeded: 0 };
+    }
   }
 
   /**

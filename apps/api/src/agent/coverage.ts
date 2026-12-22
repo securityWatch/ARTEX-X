@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { ExplorationStore } from "../db/exploration.js";
-import { listAssets } from "../db/assets.js";
-import { query, toNum } from "../db/query.js";
+import { listAssets, type Asset } from "../db/assets.js";
+import { exec, query, toNum } from "../db/query.js";
 import { VULN_CLASS_MATRIX } from "./prompts.js";
 
 // Discovery-coverage accounting + deterministic frontier feeding.
@@ -32,6 +32,168 @@ export interface Coverage {
   untested: CoverageEndpoint[];
   covered_vulnclasses: string[];
   missing_vulnclasses: string[];
+}
+
+// Ports that a full scan found open but no child task ever drove are a coverage
+// hole that the endpoint ledger cannot see: service assets from `insert_assets`
+// can have port + ip but no URL, so they are not endpoints. A worker that
+// classifies an unknown TCP port as "not HTTP" usually leaves that service
+// untested forever. The deterministic gate below restores those holes.
+export type PortServiceLike = Pick<
+  Asset,
+  "id" | "port" | "url" | "ip" | "domain" | "serviceType" | "serviceName"
+>;
+
+export interface PortCoverageSpot {
+  key: string;
+  assetId: number;
+  host: string;
+  port: number;
+}
+
+export interface PortCoverage {
+  total: number;
+  covered: number;
+  uncovered: PortCoverageSpot[];
+}
+
+function parseTargetUrl(raw: string | null | undefined): { host: string; port: number } | null {
+  if (!raw || !/^[a-z][a-z0-9+.-]*:\/\//i.test(raw.trim())) return null;
+  try {
+    const u = new URL(raw.trim());
+    const port = u.port ? Number.parseInt(u.port, 10) : u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : 0;
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host && port > 0 ? { host, port } : null;
+  } catch {
+    return null;
+  }
+}
+
+function taskTargetKeys(name: string): string[] {
+  const out: string[] = [];
+  for (const m of name.matchAll(/\b(?:https?|tcp):\/\/[^\s,;'"<>]+/gi)) {
+    const parsed = parseTargetUrl(m[0]);
+    if (parsed) out.push(`${parsed.host}:${parsed.port}`);
+  }
+  return out;
+}
+
+/** Known non-HTTP service names must not be forced into an HTTP web test. */
+const NON_HTTP_SERVICE_RE =
+  /(?:^|[^a-z])(?:ftp|ssh|smtp|smtps|imap|pop3|ldap|ldaps|mysql|postgres|postgresql|mongodb|redis|memcache|memcached|rdp|vnc|smb|netbios|microsoft-ds|dns|ntp|snmp|telnet|oracle|mssql)(?:$|[^a-z])/i;
+
+function isHttpCandidate(s: PortServiceLike): boolean {
+  if ((s.serviceType ?? "").toLowerCase() === "http") return true;
+  if (s.url && /^https?:\/\//i.test(s.url)) return true;
+  const name = (s.serviceName ?? "").toLowerCase();
+  if (NON_HTTP_SERVICE_RE.test(name)) return false;
+  // Unknown/unknown-tcp/ssl/nginx/... is exactly the class that the root
+  // previously skipped after a short curl timeout. Let a worker try both
+  // HTTP and HTTPS before deciding it is not a web service.
+  return name === "" || /(?:unknown|tcp|http|ssl|web|nginx|apache|tomcat|jetty|spring|thinkphp|express|basehttp)/i.test(name);
+}
+
+/**
+ * Pure port-coverage reconciliation. `tasks` should contain the root's child/
+ * pivot tasks (their target URL is the coverage witness). Duplicate service
+ * rows for the same host:port collapse to one spot.
+ */
+export function computePortCoverage(
+  services: readonly PortServiceLike[],
+  tasks: readonly { name: string }[],
+): PortCoverage {
+  const taskTargets = new Set<string>();
+  for (const t of tasks) for (const key of taskTargetKeys(t.name ?? "")) taskTargets.add(key);
+
+  const found = new Map<string, PortCoverageSpot>();
+  for (const s of services) {
+    if (!isHttpCandidate(s)) continue;
+    const fromUrl = parseTargetUrl(s.url);
+    const host = (fromUrl?.host ?? s.ip ?? s.domain ?? "").trim().toLowerCase();
+    const port = Number(s.port ?? 0) > 0 ? Number(s.port) : fromUrl?.port ?? 0;
+    if (!host || !port) continue;
+    const key = `${host}:${port}`;
+    if (!found.has(key)) {
+      found.set(key, {
+        key: `uncovered_open_port|${host}|${port}`,
+        assetId: s.id,
+        host,
+        port,
+      });
+    }
+  }
+  const uncovered = [...found.values()].filter((s) => !taskTargets.has(`${s.host}:${s.port}`));
+  return { total: found.size, covered: found.size - uncovered.length, uncovered };
+}
+
+/**
+ * Deterministically seed one intent for each open service port that has no
+ * child/pivot task covering it. `task_frontier_spots` makes the repair at-most-
+ * once so a genuinely dead/silent port cannot loop forever.
+ */
+export async function seedPortCoverageIntents(
+  pool: Pool,
+  store: ExplorationStore,
+  taskId: number,
+  maxThisRound: number,
+): Promise<number> {
+  const services = await listAssets(pool, { taskId, type: "service", limit: 5000 }).catch(() => [] as Asset[]);
+  if (services.length === 0) return 0;
+  const tasks = await query<{ name: string }>(
+    pool,
+    `SELECT name FROM tasks WHERE root_task_id = $1 AND id <> $1`,
+    [taskId],
+  ).catch(() => [] as { name: string }[]);
+  const cov = computePortCoverage(services, tasks);
+  if (cov.uncovered.length === 0) return 0;
+  const seenRows = await query<{ key: string }>(
+    pool,
+    `SELECT key FROM task_frontier_spots WHERE root_task_id = $1`,
+    [taskId],
+  ).catch(() => [] as { key: string }[]);
+  const seen = new Set(seenRows.map((r) => r.key));
+  let added = 0;
+  for (const s of cov.uncovered) {
+    if (seen.has(s.key)) continue;
+    const inserted = await exec(
+      pool,
+      `INSERT INTO task_frontier_spots(root_task_id, key, kind, host, route, missing_vector, priority, prompted_at)
+       VALUES ($1,$2,'uncovered_open_port',$3,$4,$5,75,now())
+       ON CONFLICT (root_task_id, key) DO NOTHING`,
+      [
+        taskId,
+        s.key,
+        s.host.slice(0, 255),
+        `:${s.port}`,
+        `端口 ${s.host}:${s.port} 已登记为开放服务，但没有 child/pivot 任务覆盖；不能用短 timeout 判定 non-HTTP`,
+      ],
+    );
+    if (!inserted) continue;
+    try {
+      await store.addIntent(
+        {
+          summary:
+            `【端口覆盖门禁】${s.host}:${s.port} 已确认开放，但仍没有 child/pivot 任务负责测试。` +
+            "请先对同一端口分别用 curl -k -i --max-time 3 http:// 和 https:// 确认协议与服务响应（不能用一次 timeout 就判为 non-HTTP）；" +
+            "若拿到 HTTP/HTTPS 响应，立即按响应页面/接口做 vuln_playbook 逐类验证并 report_finding。若双协议都超时，用 nmap -sV -Pn -p 端口确认服务并写入 scoped fact，禁止直接泛化。",
+          port_coverage_seed: true,
+        },
+        4,
+        [s.assetId],
+        "system",
+      );
+      added += 1;
+    } catch {
+      /* spot is recorded: veto once rather than spin on a failed add */
+    }
+    if (added >= Math.max(1, maxThisRound)) break;
+  }
+  return added;
+}
+
+/** True when a goal asks for reproducible/confirmed findings (Chinese + English). */
+export function goalTextRequestsFindings(text: string): boolean {
+  return /(?:发现|漏洞|可复现|复现|证据|finding|vulnerab|exploit|proof|evidence|poc)/i.test(text ?? "");
 }
 
 /** Generic tokens that should not, on their own, make two classes "match". */
