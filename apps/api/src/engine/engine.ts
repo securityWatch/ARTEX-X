@@ -597,7 +597,7 @@ export class Engine {
               "只有覆盖完并给出明确 negative/scoped 证据后，才能在下一轮 prove_goal 标记完成。",
             zero_finding_guard: true,
           },
-          4,
+          10, // above normal planner intents (5) so this verification is not starved
           [],
           "system",
         );

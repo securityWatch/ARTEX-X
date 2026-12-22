@@ -69,11 +69,28 @@ function parseTargetUrl(raw: string | null | undefined): { host: string; port: n
   }
 }
 
-function taskTargetKeys(name: string): string[] {
+function taskTargetKeys(text: string): string[] {
   const out: string[] = [];
-  for (const m of name.matchAll(/\b(?:https?|tcp):\/\/[^\s,;'"<>]+/gi)) {
+  for (const m of text.matchAll(/\b(?:https?|tcp):\/\/[^\s,;'"<>]+/gi)) {
     const parsed = parseTargetUrl(m[0]);
     if (parsed) out.push(`${parsed.host}:${parsed.port}`);
+  }
+  // Child names created by the planner are sometimes custom Chinese labels
+  // ("端口8087 JavaSecLab 全模块渗透测试") rather than bare target URLs; the
+  // description also carries "139.224.53.106:9999". Accept both without
+  // mistaking a time value for a host: the host part must be an IP or domain.
+  for (const m of text.matchAll(/\b((?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9-]+\.)+[a-z]{2,}):(\d{1,5})\b/gi)) {
+    const port = Number.parseInt(m[2] ?? "", 10);
+    if (port > 0) out.push(`${(m[1] ?? "").toLowerCase()}:${port}`);
+  }
+  return out;
+}
+
+function taskPortLabels(text: string): number[] {
+  const out: number[] = [];
+  for (const m of text.matchAll(/(?:端口|port)\s*[:：#]?\s*(\d{1,5})/gi)) {
+    const port = Number.parseInt(m[1] ?? "", 10);
+    if (port > 0) out.push(port);
   }
   return out;
 }
@@ -100,10 +117,15 @@ function isHttpCandidate(s: PortServiceLike): boolean {
  */
 export function computePortCoverage(
   services: readonly PortServiceLike[],
-  tasks: readonly { name: string }[],
+  tasks: readonly { name: string; description?: string | null }[],
 ): PortCoverage {
   const taskTargets = new Set<string>();
-  for (const t of tasks) for (const key of taskTargetKeys(t.name ?? "")) taskTargets.add(key);
+  const portOnlyTargets = new Set<number>();
+  for (const t of tasks) {
+    const text = `${t.name ?? ""}\n${t.description ?? ""}`;
+    for (const key of taskTargetKeys(text)) taskTargets.add(key);
+    for (const port of taskPortLabels(text)) portOnlyTargets.add(port);
+  }
 
   const found = new Map<string, PortCoverageSpot>();
   for (const s of services) {
@@ -122,7 +144,17 @@ export function computePortCoverage(
       });
     }
   }
-  const uncovered = [...found.values()].filter((s) => !taskTargets.has(`${s.host}:${s.port}`));
+  const hostsByPort = new Map<number, Set<string>>();
+  for (const s of found.values()) {
+    const hosts = hostsByPort.get(s.port) ?? new Set<string>();
+    hosts.add(s.host);
+    hostsByPort.set(s.port, hosts);
+  }
+  const uncovered = [...found.values()].filter(
+    (s) =>
+      !taskTargets.has(`${s.host}:${s.port}`) &&
+      !(portOnlyTargets.has(s.port) && hostsByPort.get(s.port)?.size === 1),
+  );
   return { total: found.size, covered: found.size - uncovered.length, uncovered };
 }
 
@@ -148,11 +180,11 @@ export async function seedPortCoverageIntents(
     return seen === 0 || Date.now() - seen >= 60_000;
   });
   if (mature.length === 0) return 0;
-  const tasks = await query<{ name: string }>(
+  const tasks = await query<{ name: string; description?: string | null }>(
     pool,
-    `SELECT name FROM tasks WHERE root_task_id = $1 AND id <> $1`,
+    `SELECT name, description FROM tasks WHERE root_task_id = $1 AND id <> $1`,
     [taskId],
-  ).catch(() => [] as { name: string }[]);
+  ).catch(() => [] as { name: string; description?: string | null }[]);
   const cov = computePortCoverage(mature, tasks);
   if (cov.uncovered.length === 0) return 0;
   const seenRows = await query<{ key: string }>(
@@ -187,7 +219,7 @@ export async function seedPortCoverageIntents(
             "若拿到 HTTP/HTTPS 响应，立即按响应页面/接口做 vuln_playbook 逐类验证并 report_finding。若双协议都超时，用 nmap -sV -Pn -p 端口确认服务并写入 scoped fact，禁止直接泛化。",
           port_coverage_seed: true,
         },
-        4,
+        10,
         [s.assetId],
         "system",
       );

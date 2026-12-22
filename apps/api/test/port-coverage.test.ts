@@ -34,6 +34,20 @@ describe("port coverage gate", () => {
     expect(cov.uncovered).toEqual([]);
   });
 
+  it("recognizes custom-named children by port label or bare host:port description", () => {
+    const services = [http(1, 8087), http(2, 9999)];
+    const tasks = [
+      { name: "端口8087 JavaSecLab 全模块渗透测试", description: "授权范围仅限 139.224.53.106 及其暴露服务（8087 在范围内）" },
+      {
+        name: "139.224.53.106:9999 新端口全服务渗透测试子任务",
+        description: "139.224.53.106:9999 由全端口扫描新发现",
+      },
+    ];
+    const cov = computePortCoverage(services, tasks);
+    expect(cov.covered).toBe(2);
+    expect(cov.uncovered).toEqual([]);
+  });
+
   it("only requests an extra finding pass when the goal asks for findings", () => {
     expect(goalTextRequestsFindings("完成授权目标 http://139.224.53.106:18081 的安全测试，并产出可复现的发现结果")).toBe(true);
     expect(goalTextRequestsFindings("确认页面是否可访问")).toBe(false);
